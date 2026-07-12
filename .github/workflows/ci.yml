@@ -1,0 +1,95 @@
+name: Backend CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python-matrix:
+    name: Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: uv sync --frozen --all-groups
+      - run: uv run pytest -n auto
+
+  quality:
+    name: Quality and security gates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: uv lock --check
+      - run: uv sync --frozen --all-groups
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy accounts assessments common curriculum learning question_bank tutor config
+      - run: uv run pytest -n auto --cov --cov-report=term-missing --cov-report=xml
+      - run: uv run bandit -q -c pyproject.toml -r accounts assessments common curriculum learning question_bank tutor
+      - run: uv run python manage.py makemigrations --check --dry-run
+      - run: uv run python manage.py spectacular --file /tmp/neetpg-schema.yaml --validate
+      - run: uv export --quiet --frozen --no-dev --no-emit-project --format requirements-txt --output-file /tmp/requirements.txt
+      - run: uv run pip-audit --no-deps --disable-pip --requirement /tmp/requirements.txt
+      - run: uv run python manage.py check --deploy
+        env:
+          DJANGO_DEBUG: "false"
+          DJANGO_SECRET_KEY: ci-only-B7q4Vx9L2m8R5s1K6z3N0p7T4w8F2h9C5d1J6y3Q0-secret-not-for-production
+          DJANGO_SECURE_SSL_REDIRECT: "true"
+          DJANGO_ALLOWED_HOSTS: api.example.test
+          CACHE_URL: redis://cache.example.test:6379/2
+          DATABASE_URL: postgresql://ci:ci@127.0.0.1:5432/ci
+          PUBLIC_BASE_URL: https://api.example.test
+
+  postgres:
+    name: PostgreSQL 17 integration
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_DB: neetprep_test
+          POSTGRES_USER: neetprep
+          POSTGRES_PASSWORD: ci-only-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U neetprep -d neetprep_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://neetprep:ci-only-password@127.0.0.1:5432/neetprep_test
+      DJANGO_SECRET_KEY: ci-only-postgres-test-secret-not-for-production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: uv sync --frozen --all-groups
+      - run: uv run python manage.py migrate --noinput
+      - run: uv run pytest -n auto

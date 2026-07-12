@@ -1,0 +1,89 @@
+from django.urls import path
+
+from assessments.views import (
+    AssessmentAbandonView,
+    AssessmentCompleteView,
+    AssessmentCreateView,
+    AssessmentInFlightView,
+    AssessmentResultView,
+    AssessmentReviewView,
+    AssessmentStartView,
+    CurrentItemView,
+    FullMockCreateView,
+    ItemReportView,
+    QuestionMessageView,
+    QuestionThreadView,
+    ResponseUpdateView,
+    SectionCompleteView,
+)
+
+app_name = "assessments"
+
+urlpatterns = [
+    path("assessments/", AssessmentCreateView.as_view(), name="assessment-create"),
+    path(
+        "assessments/full-mock/",
+        FullMockCreateView.as_view(),
+        name="full-mock-create",
+    ),
+    path(
+        "assessments/in-flight/",
+        AssessmentInFlightView.as_view(),
+        name="assessment-in-flight",
+    ),
+    path(
+        "assessments/<uuid:attempt_id>/start/",
+        AssessmentStartView.as_view(),
+        name="assessment-start",
+    ),
+    path(
+        "assessments/<uuid:attempt_id>/abandon/",
+        AssessmentAbandonView.as_view(),
+        name="assessment-abandon",
+    ),
+    path(
+        "assessments/<uuid:attempt_id>/current-item/",
+        CurrentItemView.as_view(),
+        name="current-item",
+    ),
+    path(
+        "assessments/<uuid:attempt_id>/responses/<uuid:item_version_id>/",
+        ResponseUpdateView.as_view(),
+        name="response-update",
+    ),
+    path(
+        "assessments/<uuid:attempt_id>/sections/<uuid:section_id>/complete/",
+        SectionCompleteView.as_view(),
+        name="section-complete",
+    ),
+    path(
+        "assessments/<uuid:attempt_id>/complete/",
+        AssessmentCompleteView.as_view(),
+        name="assessment-complete",
+    ),
+    path(
+        "assessments/<uuid:attempt_id>/result/",
+        AssessmentResultView.as_view(),
+        name="assessment-result",
+    ),
+    path(
+        "assessments/<uuid:attempt_id>/review/",
+        AssessmentReviewView.as_view(),
+        name="assessment-review",
+    ),
+    path(
+        "assessments/<uuid:attempt_id>/items/<uuid:item_version_id>/report/",
+        ItemReportView.as_view(),
+        name="item-report",
+    ),
+    path(
+        "assessments/<uuid:attempt_id>/items/<uuid:item_version_id>/thread/",
+        QuestionThreadView.as_view(),
+        name="question-thread",
+    ),
+    path(
+        "question-threads/<uuid:thread_id>/messages/",
+        QuestionMessageView.as_view(),
+        name="question-message",
+    ),
+]

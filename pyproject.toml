@@ -1,0 +1,98 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "neet-pg-prep-ai"
+version = "0.1.0"
+description = "Evidence-based adaptive NEET-PG preparation backend"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Proprietary" }
+authors = [{ name = "NEET-PG Prep AI" }]
+dependencies = [
+  "Django>=5.2,<5.3",
+  "djangorestframework>=3.17,<3.18",
+  "django-filter>=25.1,<26",
+  "drf-spectacular>=0.28,<0.29",
+  "dj-database-url>=2.3,<3",
+  "psycopg[binary]>=3.2,<3.3",
+  "pgvector>=0.4,<0.5",
+  "celery>=5.6,<5.7",
+  "redis>=6,<7",
+  "openai>=2,<3",
+  "pydantic>=2.11,<3",
+  "PyJWT[crypto]>=2.10,<3",
+  "httpx>=0.28,<0.29",
+  "whitenoise>=6.9,<7",
+  "gunicorn>=23,<24",
+]
+
+[dependency-groups]
+dev = [
+  "pytest>=8.4,<9",
+  "pytest-django>=4.11,<5",
+  "pytest-cov>=6.2,<7",
+  "pytest-xdist>=3.8,<4",
+  "hypothesis>=6.135,<7",
+  "factory-boy>=3.3,<4",
+  "freezegun>=1.5,<2",
+  "ruff>=0.12,<0.13",
+  "mypy>=1.16,<2",
+  "django-stubs>=5.2,<5.3",
+  "djangorestframework-stubs>=3.16,<3.17",
+  "bandit>=1.8,<2",
+  "pip-audit>=2.9,<3",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["config", "common", "accounts", "curriculum", "question_bank", "assessments", "learning", "tutor"]
+
+[tool.pytest.ini_options]
+DJANGO_SETTINGS_MODULE = "config.settings"
+python_files = ["test_*.py", "*_test.py"]
+addopts = "-ra --strict-markers --strict-config"
+testpaths = ["tests", "accounts/tests", "curriculum/tests", "question_bank/tests", "assessments/tests", "learning/tests", "tutor/tests"]
+markers = [
+  "integration: tests crossing module or persistence boundaries",
+  "slow: deliberately expensive validation",
+]
+
+[tool.coverage.run]
+branch = true
+source = ["accounts", "curriculum", "question_bank", "assessments", "learning", "tutor", "common"]
+omit = ["*/migrations/*", "*/tests/*"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+fail_under = 85
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+exclude = ["*/migrations/*"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "DJ", "RUF"]
+ignore = ["DJ001", "E501", "RUF012"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["accounts", "assessments", "common", "config", "curriculum", "learning", "question_bank", "tutor"]
+
+[tool.mypy]
+python_version = "3.11"
+plugins = ["mypy_django_plugin.main", "mypy_drf_plugin.main"]
+check_untyped_defs = true
+disallow_untyped_defs = false
+follow_imports = "skip"
+ignore_missing_imports = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+exclude = "(^|/)(migrations|tests)/|(^|/)admin\\.py$"
+
+[tool.django-stubs]
+django_settings_module = "config.settings"
+
+[tool.bandit]
+exclude_dirs = ["tests", "migrations"]
