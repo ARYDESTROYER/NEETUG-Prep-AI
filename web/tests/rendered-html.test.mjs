@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 const workerUrl = new URL("../dist/server/index.js", import.meta.url);
@@ -9,6 +10,11 @@ const env = {
   ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) },
 };
 const context = { waitUntil() {}, passThroughOnException() {} };
+
+test("production output contains no machine-local font URLs", async () => {
+  const serverBundle = await readFile(new URL("../dist/server/index.js", import.meta.url), "utf8");
+  assert.doesNotMatch(serverBundle, /_vinext_fonts|\/Users\/|file:\/\//i);
+});
 
 async function render(pathname) {
   return worker.fetch(

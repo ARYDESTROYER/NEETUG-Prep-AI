@@ -5,12 +5,18 @@ import { sites } from "./build/sites-vite-plugin";
 // macOS Seatbelt blocks FSEvents, so Codex previews need polling for HMR.
 const isCodexSeatbeltSandbox = process.env.CODEX_SANDBOX === "seatbelt";
 
+const localWorkerVars = Object.fromEntries(
+  ["BACKEND_API_BASE_URL", "AI_CONSENT_VERSION"]
+    .map((key) => [key, process.env[key]] as const)
+    .filter((entry): entry is readonly [string, string] => Boolean(entry[1])),
+);
+
 const localBindingConfig = {
   main: "./worker/index.ts",
   compatibility_flags: ["nodejs_compat"],
 };
 
-export default defineConfig(async () => {
+export default defineConfig(async ({ command }) => {
   // Keep Wrangler and Miniflare state project-local. These are non-secret tool
   // settings; application environment belongs in ignored `.env*` files.
   process.env.WRANGLER_WRITE_LOGS ??= "false";
@@ -29,7 +35,10 @@ export default defineConfig(async () => {
       sites(),
       cloudflare({
         viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] },
-        config: localBindingConfig,
+        config: {
+          ...localBindingConfig,
+          ...(command === "serve" ? { vars: localWorkerVars } : {}),
+        },
       }),
     ],
   };

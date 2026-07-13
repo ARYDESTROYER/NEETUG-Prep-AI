@@ -33,6 +33,8 @@ npm run dev
 
 `BACKEND_API_BASE_URL` is server-only and should include the backend API prefix and trailing slash, for example `http://127.0.0.1:8000/api/v1/`. `AI_CONSENT_VERSION` is a non-secret policy version shown to the backend when the learner explicitly grants optional AI adaptation.
 
+The root Docker Compose web profile loads the non-secret Docker-network values from `compose.env`. The Vite configuration exposes only those declared values to the local Worker while serving; production builds do not bake the local API origin into the output.
+
 The OpenAI API key belongs only in the backend environment. It must never be configured in this web package or shipped to the browser.
 
 ## Verification
