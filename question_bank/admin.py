@@ -1,9 +1,11 @@
 from django.contrib import admin
 
 from question_bank.models import (
+    ContentReviewDecision,
     ContentSource,
     EditorialQueueEntry,
     Item,
+    ItemCalibrationSnapshot,
     ItemConcept,
     ItemOption,
     ItemVersion,
@@ -163,3 +165,77 @@ class EditorialQueueEntryAdmin(admin.ModelAdmin):
         "created_at",
         "updated_at",
     )
+
+
+@admin.register(ContentReviewDecision)
+class ContentReviewDecisionAdmin(admin.ModelAdmin):
+    list_display = ("gate", "decision", "reviewer", "item_version", "source", "decided_at")
+    list_filter = ("gate", "decision", "decided_at")
+    search_fields = (
+        "reviewer",
+        "notes",
+        "idempotency_key",
+        "item_version__item__external_id",
+        "source__external_id",
+    )
+    readonly_fields = (
+        "item_version",
+        "source",
+        "gate",
+        "decision",
+        "reviewer",
+        "notes",
+        "idempotency_key",
+        "request_fingerprint",
+        "decided_at",
+        "created_at",
+        "updated_at",
+    )
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(ItemCalibrationSnapshot)
+class ItemCalibrationSnapshotAdmin(admin.ModelAdmin):
+    list_display = (
+        "item_version",
+        "sample_size",
+        "facility",
+        "difficulty_estimate",
+        "discrimination",
+        "calibrated_at",
+    )
+    list_filter = ("method", "item_status_snapshot", "source_provenance_snapshot")
+    search_fields = ("item_version__item__external_id", "operator", "evidence_fingerprint")
+    readonly_fields = (
+        "item_version",
+        "evidence_fingerprint",
+        "sample_size",
+        "correct_count",
+        "facility",
+        "difficulty_estimate",
+        "discrimination",
+        "method",
+        "operator",
+        "item_status_snapshot",
+        "source_provenance_snapshot",
+        "calibrated_at",
+        "created_at",
+        "updated_at",
+    )
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False

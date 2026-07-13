@@ -23,7 +23,7 @@ from question_bank.models import (
     ItemVersion,
     ReviewStatus,
 )
-from question_bank.services.validation import promote_to_operational, validate_item_version
+from question_bank.services.validation import validate_item_version
 
 
 class BankImportError(ValueError):
@@ -32,6 +32,7 @@ class BankImportError(ValueError):
 
 @dataclass(slots=True)
 class ImportResult:
+    dry_run: bool = False
     created: int = 0
     revised: int = 0
     skipped: int = 0
@@ -45,6 +46,7 @@ class ImportResult:
 
     def as_dict(self) -> dict[str, Any]:
         return {
+            "dry_run": self.dry_run,
             "processed": self.processed,
             "created": self.created,
             "revised": self.revised,
@@ -221,6 +223,15 @@ def _resolve_source(payload: Any) -> ContentSource:
         "reviewed_by": str(payload.get("reviewed_by", "")).strip(),
         "reviewed_at": _optional_datetime(payload.get("reviewed_at"), "source.reviewed_at"),
     }
+    if (
+        source_workflow_values["rights_status"] != ContentSource.RightsStatus.PENDING
+        or source_workflow_values["approval_status"] != ReviewStatus.PENDING
+        or source_workflow_values["reviewed_by"]
+        or source_workflow_values["reviewed_at"] is not None
+    ):
+        raise BankImportError(
+            "Source approvals cannot be imported. Use the explicit staff review workflow."
+        )
     existing = ContentSource.objects.filter(external_id=external_id).first()
     if existing:
         conflicts = [
@@ -272,14 +283,13 @@ def _resolve_source(payload: Any) -> ContentSource:
     )
 
 
-def _review_values(record: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
+def _review_values(record: Mapping[str, Any]) -> dict[str, Any]:
     payload = record.get("reviews")
     if payload is None:
         payload = {}
     if not isinstance(payload, dict):
         raise BankImportError("'reviews' must be an object")
     values: dict[str, Any] = {}
-    explicit_medical_approval = False
     for key, prefix in (
         ("medical", "medical"),
         ("item_writing", "item_writing"),
@@ -297,14 +307,14 @@ def _review_values(record: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
         )
         reviewer = str(review.get("reviewer", "")).strip()
         reviewed_at = _optional_datetime(review.get("reviewed_at"), f"reviews.{key}.reviewed_at")
+        if status != ReviewStatus.PENDING or reviewer or reviewed_at is not None:
+            raise BankImportError(
+                "Human review decisions cannot be imported. Use the explicit staff review workflow."
+            )
         values[f"{prefix}_review_status"] = status
         values[f"{prefix}_reviewer"] = reviewer
         values[f"{prefix}_reviewed_at"] = reviewed_at
-        if key == "medical":
-            explicit_medical_approval = (
-                status == ReviewStatus.APPROVED and bool(reviewer) and reviewed_at is not None
-            )
-    return values, explicit_medical_approval
+    return values
 
 
 def _import_record(record: Mapping[str, Any]) -> tuple[str, bool]:
@@ -324,7 +334,7 @@ def _import_record(record: Mapping[str, Any]) -> tuple[str, bool]:
         return "skipped", False
 
     source = _resolve_source(record.get("source"))
-    review_values, explicit_medical_approval = _review_values(record)
+    review_values = _review_values(record)
     requested_status = _choice(
         record.get("status"),
         ItemVersion.Status,
@@ -406,54 +416,60 @@ def _import_record(record: Mapping[str, Any]) -> tuple[str, bool]:
         raise BankImportError(
             "; ".join(f"{issue.code}: {issue.message}" for issue in report.structural_errors)
         )
-    if requested_status == ItemVersion.Status.OPERATIONAL and explicit_medical_approval:
-        promote_to_operational(version)
-        report = validate_item_version(version)
-    elif requested_status == ItemVersion.Status.FIELD_TEST and explicit_medical_approval:
-        if not report.is_publishable:
-            raise BankImportError(
-                "FIELD_TEST requires all serving gates: "
-                + "; ".join(issue.message for issue in report.gate_failures)
-            )
-        version.status = ItemVersion.Status.FIELD_TEST
-        version.save(update_fields=("status", "updated_at"))
-    elif explicit_medical_approval and requested_status in {
-        ItemVersion.Status.MEDICAL_REVIEW,
-        ItemVersion.Status.RETIRED,
-        ItemVersion.Status.QUARANTINED,
-    }:
-        version.status = requested_status
-        version.save(update_fields=("status", "updated_at"))
-    return ("created" if created_item else "revised"), bool(report.gate_failures)
+    requested_serving_state = requested_status != ItemVersion.Status.DRAFT
+    return ("created" if created_item else "revised"), bool(
+        report.gate_failures or requested_serving_state
+    )
 
 
 def import_records(
-    records: Iterable[Mapping[str, Any]], *, stop_on_error: bool = False
+    records: Iterable[Mapping[str, Any]],
+    *,
+    stop_on_error: bool = False,
+    dry_run: bool = False,
 ) -> ImportResult:
-    result = ImportResult()
-    for index, record in enumerate(records, start=1):
-        try:
-            with transaction.atomic():
-                action, gate_blocked = _import_record(record)
-        except (BankImportError, IntegrityError, ValidationError, ValueError, TypeError) as exc:
-            result.failed += 1
-            result.errors.append(
-                {
-                    "index": index,
-                    "external_id": record.get("external_id")
-                    if isinstance(record, Mapping)
-                    else None,
-                    "error": str(exc),
-                }
-            )
-            if stop_on_error:
-                raise BankImportError(str(exc)) from exc
-            continue
-        setattr(result, action, getattr(result, action) + 1)
-        if gate_blocked:
-            result.gate_blocked += 1
+    result = ImportResult(dry_run=dry_run)
+
+    def process() -> None:
+        for index, record in enumerate(records, start=1):
+            try:
+                with transaction.atomic():
+                    action, gate_blocked = _import_record(record)
+            except (BankImportError, IntegrityError, ValidationError, ValueError, TypeError) as exc:
+                result.failed += 1
+                result.errors.append(
+                    {
+                        "index": index,
+                        "external_id": record.get("external_id")
+                        if isinstance(record, Mapping)
+                        else None,
+                        "error": str(exc),
+                    }
+                )
+                if stop_on_error:
+                    raise BankImportError(str(exc)) from exc
+                continue
+            setattr(result, action, getattr(result, action) + 1)
+            if gate_blocked:
+                result.gate_blocked += 1
+
+    if dry_run:
+        with transaction.atomic():
+            process()
+            transaction.set_rollback(True)
+    else:
+        process()
     return result
 
 
-def import_question_bank(path: str | Path, *, stop_on_error: bool = False) -> ImportResult:
-    return import_records(iter_bank_records(path), stop_on_error=stop_on_error)
+def import_question_bank(
+    path: str | Path,
+    *,
+    stop_on_error: bool = False,
+    dry_run: bool = False,
+) -> ImportResult:
+    return import_records(
+        iter_bank_records(path),
+        stop_on_error=stop_on_error,
+        dry_run=dry_run,
+    )

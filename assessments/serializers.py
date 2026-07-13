@@ -211,6 +211,7 @@ class CurrentItemSerializer(serializers.Serializer):
     stem = serializers.SerializerMethodField()
     options = serializers.SerializerMethodField()
     section = serializers.SerializerMethodField()
+    server_time = serializers.DateTimeField(read_only=True)
     remaining_seconds = serializers.IntegerField(read_only=True)
     answered_count = serializers.IntegerField(read_only=True)
     section_item_count = serializers.IntegerField(read_only=True)

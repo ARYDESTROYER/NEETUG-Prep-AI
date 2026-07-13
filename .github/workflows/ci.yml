@@ -1,4 +1,4 @@
-name: Backend CI
+name: Full-stack CI
 
 on:
   push:
@@ -8,10 +8,45 @@ permissions:
   contents: read
 
 concurrency:
-  group: backend-ci-${{ github.ref }}
+  group: full-stack-ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  web:
+    name: Learner web app
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: web-present
+        run: |
+          if [ -f web/package-lock.json ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "web/ is absent; backend CI remains independent."
+          fi
+      - uses: actions/setup-node@v4
+        if: steps.web-present.outputs.present == 'true'
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+        if: steps.web-present.outputs.present == 'true'
+        working-directory: web
+      - run: npm run lint
+        if: steps.web-present.outputs.present == 'true'
+        working-directory: web
+      - run: npm run typecheck
+        if: steps.web-present.outputs.present == 'true'
+        working-directory: web
+      - run: npm test
+        if: steps.web-present.outputs.present == 'true'
+        working-directory: web
+      - run: npm audit --omit=dev --audit-level=moderate
+        if: steps.web-present.outputs.present == 'true'
+        working-directory: web
+
   python-matrix:
     name: Python ${{ matrix.python-version }}
     runs-on: ubuntu-latest

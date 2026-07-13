@@ -1,7 +1,10 @@
-.PHONY: install migrate seed test test-all lint format check dependencies run worker beat
+.PHONY: install install-web migrate seed test test-all test-web lint lint-web format check check-all check-web dependencies run run-web worker beat
 
 install:
 	uv sync --frozen --all-groups
+
+install-web:
+	cd web && npm ci
 
 migrate:
 	uv run python manage.py migrate
@@ -15,9 +18,16 @@ test:
 test-all:
 	uv run pytest -n auto --cov --cov-report=term-missing --cov-report=xml
 
+test-web:
+	cd web && npm test
+
 lint:
 	uv run ruff check .
 	uv run ruff format --check .
+
+lint-web:
+	cd web && npm run lint
+	cd web && npm run typecheck
 
 format:
 	uv run ruff check --fix .
@@ -36,8 +46,16 @@ check: lint test-all
 	uv run bandit -q -c pyproject.toml -r accounts assessments common curriculum learning question_bank tutor
 	$(MAKE) dependencies
 
+check-all: check check-web
+
+check-web: lint-web test-web
+	cd web && npm audit --omit=dev --audit-level=moderate
+
 run:
 	uv run python manage.py runserver
+
+run-web:
+	cd web && npm run dev
 
 worker:
 	uv run celery -A config worker --loglevel=INFO

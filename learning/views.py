@@ -1,4 +1,5 @@
 from django.db import transaction
+from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import serializers, status
@@ -41,10 +42,17 @@ from learning.services import (
     next_pending_activity,
 )
 
+NEET_PG_FAMILY_CODE = "neet-pg"
+
 
 def current_cycle() -> ExamCycle:
+    neet_pg_family = Q(exam_family__code=NEET_PG_FAMILY_CODE) | Q(
+        exam_family__code__startswith=f"{NEET_PG_FAMILY_CODE}-"
+    )
     cycle = (
         ExamCycle.objects.filter(
+            neet_pg_family,
+            exam_family__is_current=True,
             starts_at__gte=timezone.now(),
             is_current=True,
             is_published=True,
@@ -54,7 +62,12 @@ def current_cycle() -> ExamCycle:
     )
     if cycle is None:
         cycle = (
-            ExamCycle.objects.filter(is_current=True, is_published=True)
+            ExamCycle.objects.filter(
+                neet_pg_family,
+                exam_family__is_current=True,
+                is_current=True,
+                is_published=True,
+            )
             .order_by("-starts_at")
             .first()
         )
@@ -63,17 +76,39 @@ def current_cycle() -> ExamCycle:
     return cycle
 
 
+def current_plan(learner, *, regenerate: bool = False) -> StudyPlan:
+    cycle = current_cycle()
+    plan = None
+    if not regenerate:
+        plan = (
+            StudyPlan.objects.filter(
+                learner=learner,
+                status=StudyPlanStatus.ACTIVE,
+                exam_cycle=cycle,
+            )
+            .select_related("exam_cycle")
+            .prefetch_related("activities__subject", "activities__concept")
+            .first()
+        )
+    if plan is None:
+        plan = generate_study_plan(learner, cycle)
+    if plan.exam_cycle_id != cycle.pk:
+        raise serializers.ValidationError(
+            {
+                "detail": (
+                    "Finish or abandon in-progress work from the previous NEET-PG cycle "
+                    "before generating the current cycle plan."
+                )
+            }
+        )
+    return plan
+
+
 class CurrentPlanView(APIView):
     serializer_class = StudyPlanSerializer
 
     def get(self, request) -> Response:
-        plan = (
-            StudyPlan.objects.filter(learner=request.user, status=StudyPlanStatus.ACTIVE)
-            .prefetch_related("activities__subject", "activities__concept")
-            .first()
-        )
-        if plan is None:
-            plan = generate_study_plan(request.user, current_cycle())
+        plan = current_plan(request.user)
         return Response(StudyPlanSerializer(plan).data)
 
     def post(self, request) -> Response:
@@ -82,7 +117,7 @@ class CurrentPlanView(APIView):
             .values_list("id", flat=True)
             .first()
         )
-        plan = generate_study_plan(request.user, current_cycle())
+        plan = current_plan(request.user, regenerate=True)
         response_status = status.HTTP_200_OK if existing_id == plan.pk else status.HTTP_201_CREATED
         return Response(StudyPlanSerializer(plan).data, status=response_status)
 
@@ -91,9 +126,7 @@ class NextActionView(APIView):
     serializer_class = PlanActivitySerializer
 
     def get(self, request) -> Response:
-        plan = StudyPlan.objects.filter(learner=request.user, status=StudyPlanStatus.ACTIVE).first()
-        if plan is None:
-            plan = generate_study_plan(request.user, current_cycle())
+        plan = current_plan(request.user)
         activity = next_pending_activity(plan)
         blueprint = current_blueprint(plan.exam_cycle)
         response = {
@@ -131,13 +164,27 @@ class ProvisionNextActionView(APIView):
 
     @transaction.atomic
     def post(self, request) -> Response:
+        cycle = current_cycle()
         plan = (
             StudyPlan.objects.select_for_update()
-            .filter(learner=request.user, status=StudyPlanStatus.ACTIVE)
+            .filter(
+                learner=request.user,
+                status=StudyPlanStatus.ACTIVE,
+                exam_cycle=cycle,
+            )
             .first()
         )
         if plan is None:
-            plan = generate_study_plan(request.user, current_cycle())
+            plan = generate_study_plan(request.user, cycle)
+        if plan.exam_cycle_id != cycle.pk:
+            raise serializers.ValidationError(
+                {
+                    "detail": (
+                        "Finish or abandon in-progress work from the previous NEET-PG cycle "
+                        "before provisioning the current cycle action."
+                    )
+                }
+            )
         activity = next_pending_activity(plan)
         if activity is None:
             raise serializers.ValidationError("The current plan has no remaining action.")
@@ -229,7 +276,7 @@ class ProvisionNextActionView(APIView):
             )
         except FormAssemblyError as exc:
             if mode != TestForm.Mode.FULL_MOCK or "fresh operational items" not in str(exc):
-                raise serializers.ValidationError(str(exc)) from exc
+                raise serializers.ValidationError({"detail": str(exc)}) from exc
             feature_snapshot.update(
                 {
                     "contains_exposed_items": True,

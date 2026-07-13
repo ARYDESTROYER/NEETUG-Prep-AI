@@ -27,6 +27,25 @@ from learning.services import (
 
 pytestmark = pytest.mark.django_db
 
+INTENSIVE_REMEDIATION_TYPES = {
+    ActivityType.LESSON,
+    ActivityType.GUIDED_PRACTICE,
+    ActivityType.DUE_REVIEW,
+    ActivityType.REMEDIATION_CHECK,
+    ActivityType.TARGETED_TEST,
+}
+
+
+def assert_daily_cap(plan: StudyPlan, daily_cap: int) -> None:
+    daily_totals: dict[object, int] = {}
+    for activity in plan.activities.all():
+        scheduled_date = timezone.localdate(activity.scheduled_for)
+        daily_totals[scheduled_date] = (
+            daily_totals.get(scheduled_date, 0) + activity.expected_minutes
+        )
+    assert daily_totals
+    assert max(daily_totals.values()) <= daily_cap
+
 
 def test_low_weight_stagnation_becomes_visible_advisory_with_sentinel_not_abandonment():
     environment = create_environment(total_questions=3, subject_count=1, item_count=3)
@@ -76,6 +95,141 @@ def test_low_weight_stagnation_becomes_visible_advisory_with_sentinel_not_abando
         activity_type=ActivityType.LESSON,
         concept=environment.concepts[0],
     ).exists()
+
+
+def test_regeneration_removes_intensive_work_when_a_concept_becomes_deprioritized():
+    environment = create_environment(total_questions=3, subject_count=1, item_count=3)
+    learner = Learner.objects.create(daily_minutes=5)
+    state = record_evidence(
+        learner=learner,
+        concept=environment.concepts[0],
+        data=EvidenceInput(is_correct=False),
+    )
+    first_plan = generate_study_plan(learner, environment.exam_cycle)
+    initial_types = {
+        activity.metadata.get("original_activity_type", activity.activity_type)
+        for activity in first_plan.activities.filter(concept=state.concept)
+    }
+    assert initial_types.issuperset(INTENSIVE_REMEDIATION_TYPES)
+
+    priority_started_at = timezone.now() - timedelta(days=11)
+    state.priority_started_at = priority_started_at
+    state.status = MasteryStatus.ACTIVE_REMEDIATION
+    state.save(update_fields=["priority_started_at", "status", "updated_at"])
+    attempt_ids = [uuid4() for _ in range(3)]
+    LearningEvidence.objects.bulk_create(
+        [
+            LearningEvidence(
+                learner=learner,
+                concept=state.concept,
+                attempt_id_snapshot=attempt_ids[index % len(attempt_ids)],
+                is_correct=False,
+                occurred_at=priority_started_at + timedelta(hours=index + 1),
+            )
+            for index in range(12)
+        ]
+    )
+    MistakeEntry.objects.create(
+        learner=learner,
+        item_version=environment.items[0],
+        concept=state.concept,
+        source_attempt_id=uuid4(),
+        error_pattern="KNOWLEDGE_GAP",
+        status=MistakeStatus.RETEST_DUE,
+        due_at=timezone.now() - timedelta(minutes=1),
+        last_seen_at=timezone.now() - timedelta(days=2),
+    )
+
+    regenerated = generate_study_plan(learner, environment.exam_cycle)
+
+    state.refresh_from_db()
+    assert state.status == MasteryStatus.DEPRIORITIZED
+    assert not regenerated.activities.filter(
+        concept=state.concept,
+        activity_type__in=INTENSIVE_REMEDIATION_TYPES,
+    ).exists()
+    concept_activities = regenerated.activities.filter(concept=state.concept)
+    assert not any(
+        activity.metadata.get("original_activity_type") in INTENSIVE_REMEDIATION_TYPES
+        for activity in concept_activities
+    )
+    advisory = concept_activities.get(activity_type=ActivityType.STRATEGY_ADVISORY)
+    decision = StagnationDecision.objects.get(learner=learner, concept=state.concept)
+    assert advisory.metadata["stagnation_decision_id"] == str(decision.pk)
+    assert concept_activities.filter(activity_type=ActivityType.SENTINEL_TEST).count() == 1
+    assert_daily_cap(regenerated, learner.daily_minutes)
+
+
+def test_active_decision_outside_top_three_keeps_one_advisory_and_recurring_sentinel():
+    environment = create_environment(total_questions=4, subject_count=4, item_count=4)
+    learner = Learner.objects.create(daily_minutes=5)
+    for concept in environment.concepts[:3]:
+        LearnerConceptState.objects.create(
+            learner=learner,
+            concept=concept,
+            status=MasteryStatus.ACTIVE_REMEDIATION,
+        )
+    deprioritized_state = LearnerConceptState.objects.create(
+        learner=learner,
+        concept=environment.concepts[3],
+        status=MasteryStatus.DEPRIORITIZED,
+    )
+    LearningEvidence.objects.bulk_create(
+        [
+            LearningEvidence(
+                learner=learner,
+                concept=deprioritized_state.concept,
+                is_correct=True,
+                occurred_at=timezone.now() + timedelta(seconds=index),
+            )
+            for index in range(8)
+        ]
+    )
+    decision = StagnationDecision.objects.create(
+        learner=learner,
+        exam_cycle=environment.exam_cycle,
+        subject=environment.subjects[3],
+        concept=deprioritized_state.concept,
+        action=StagnationAction.DEPRIORITIZE,
+        days_observed=11,
+        evidence_count=12,
+        distinct_attempt_count=3,
+        baseline_mastery=0.5,
+        current_mastery=0.3,
+        mastery_gain=-0.2,
+        expected_questions=1,
+        expected_marks=4,
+        rationale="Keep this low-return area on sentinel coverage only.",
+        sentinel_interval_days=2,
+    )
+
+    first_plan = generate_study_plan(learner, environment.exam_cycle)
+
+    assert str(deprioritized_state.concept_id) not in {
+        row["concept_id"] for row in first_plan.weakness_snapshot[:3]
+    }
+    assert not first_plan.activities.filter(
+        concept=deprioritized_state.concept,
+        activity_type__in=INTENSIVE_REMEDIATION_TYPES,
+    ).exists()
+    decision_rows = first_plan.activities.filter(concept=deprioritized_state.concept)
+    assert decision_rows.filter(activity_type=ActivityType.STRATEGY_ADVISORY).count() == 1
+    sentinel = decision_rows.get(activity_type=ActivityType.SENTINEL_TEST)
+    assert sentinel.metadata["stagnation_decision_id"] == str(decision.pk)
+    assert_daily_cap(first_plan, learner.daily_minutes)
+
+    sentinel.status = ActivityStatus.COMPLETED
+    sentinel.completed_at = timezone.now()
+    sentinel.save(update_fields=["status", "completed_at", "updated_at"])
+    regenerated = generate_study_plan(learner, environment.exam_cycle)
+    regenerated_again = generate_study_plan(learner, environment.exam_cycle)
+
+    for plan in (regenerated, regenerated_again):
+        rows = plan.activities.filter(concept=deprioritized_state.concept)
+        assert rows.filter(activity_type=ActivityType.STRATEGY_ADVISORY).count() == 1
+        assert rows.filter(activity_type=ActivityType.SENTINEL_TEST).count() == 1
+        assert not rows.filter(activity_type__in=INTENSIVE_REMEDIATION_TYPES).exists()
+        assert_daily_cap(plan, learner.daily_minutes)
 
 
 def test_fresh_success_restores_a_deprioritized_concept_and_only_one_plan_stays_active():

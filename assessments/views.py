@@ -85,6 +85,8 @@ def _creation_identity(request, data: dict) -> tuple[str, str]:
     key = header_key or body_key
     if not key:
         raise ValidationError({"idempotency_key": "This field is required."})
+    if len(key) > 128:
+        raise ValidationError({"idempotency_key": "Ensure this value has at most 128 characters."})
     fingerprint_payload = {name: value for name, value in data.items() if name != "idempotency_key"}
     canonical = json.dumps(
         fingerprint_payload,
@@ -104,8 +106,8 @@ def _raise_domain_error(exc: AssessmentError) -> NoReturn:
     ):
         raise Conflict(str(exc)) from exc
     if isinstance(exc, FormAssemblyError):
-        raise ValidationError(str(exc)) from exc
-    raise ValidationError(str(exc)) from exc
+        raise ValidationError({"detail": str(exc)}) from exc
+    raise ValidationError({"detail": str(exc)}) from exc
 
 
 def _in_flight_attempt(learner: Learner) -> Attempt | None:
@@ -140,14 +142,14 @@ def _full_mock_in_flight_response(attempt: Attempt) -> Response:
     if attempt.test_form.mode == TestForm.Mode.FULL_MOCK:
         payload.update({"reused_in_flight": True, "conflict": None})
         return Response(payload)
+    detail = "Complete or abandon the current assessment before creating a full mock."
     payload.update(
         {
+            "detail": detail,
             "reused_in_flight": False,
             "conflict": {
                 "code": "IN_FLIGHT_ASSESSMENT",
-                "detail": (
-                    "Complete or abandon the current assessment before creating a full mock."
-                ),
+                "detail": detail,
                 "existing_mode": attempt.test_form.mode,
             },
             "full_mock_available_after_abandonment": True,

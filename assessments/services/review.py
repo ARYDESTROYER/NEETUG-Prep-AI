@@ -6,6 +6,7 @@ from uuid import UUID
 
 from django.db import transaction
 
+from accounts.consent import current_ai_consent_grant
 from accounts.models import Learner
 from assessments.exceptions import (
     AssessmentBoundaryError,
@@ -192,13 +193,17 @@ def create_question_message(
     idempotency_key = idempotency_key.strip()
     if len(idempotency_key) > 128:
         raise IdempotencyConflict("Message idempotency key is too long.")
+    locked_learner = Learner.objects.select_for_update().get(pk=learner.pk)
     try:
-        thread = QuestionThread.objects.select_for_update().get(pk=thread_id, learner=learner)
+        thread = QuestionThread.objects.select_for_update().get(
+            pk=thread_id,
+            learner=locked_learner,
+        )
     except (QuestionThread.DoesNotExist, ValueError) as exc:
         raise AssessmentNotFound("Question thread not found.") from exc
     if thread.status != QuestionThread.Status.OPEN:
         raise InvalidAttemptState("This question thread is closed.")
-    _completed_attempt(attempt_id=thread.attempt_id, learner=learner)
+    _completed_attempt(attempt_id=thread.attempt_id, learner=locked_learner)
     if idempotency_key:
         existing = QuestionMessage.objects.filter(
             thread=thread,
@@ -210,12 +215,15 @@ def create_question_message(
                     "The message idempotency key was already used for different content."
                 )
             return existing
+    consent = current_ai_consent_grant(locked_learner)
     message = QuestionMessage.objects.create(
         thread=thread,
         role=QuestionMessage.Role.LEARNER,
         content=content,
         status=QuestionMessage.Status.COMPLETED,
         idempotency_key=idempotency_key,
+        ai_consent_version_snapshot=consent.version if consent else "",
+        ai_consent_granted_at_snapshot=consent.granted_at if consent else None,
     )
     OutboxEvent.objects.create(
         topic="assessment.question_message.created",
@@ -225,7 +233,12 @@ def create_question_message(
         payload={
             "message_id": str(message.pk),
             "thread_id": str(thread.pk),
-            "learner_id": str(learner.pk),
+            "learner_id": str(locked_learner.pk),
+            "ai_consent": {
+                "eligible": consent is not None,
+                "version": consent.version if consent else "",
+                "granted_at": consent.granted_at.isoformat() if consent else None,
+            },
         },
     )
     return message

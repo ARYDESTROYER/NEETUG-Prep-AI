@@ -17,6 +17,11 @@ class Command(BaseCommand):
             action="store_true",
             help="Stop at the first invalid record instead of collecting failures.",
         )
+        parser.add_argument(
+            "--dry-run",
+            action="store_true",
+            help="Validate the complete batch and report row actions without persisting content.",
+        )
 
     def handle(self, *args, **options):
         totals: dict[str, Any] = {
@@ -27,10 +32,15 @@ class Command(BaseCommand):
             "failed": 0,
             "gate_blocked": 0,
             "errors": [],
+            "dry_run": bool(options["dry_run"]),
         }
         try:
             for path in options["paths"]:
-                result = import_question_bank(path, stop_on_error=options["stop_on_error"])
+                result = import_question_bank(
+                    path,
+                    stop_on_error=options["stop_on_error"],
+                    dry_run=options["dry_run"],
+                )
                 payload = result.as_dict()
                 for key in (
                     "processed",

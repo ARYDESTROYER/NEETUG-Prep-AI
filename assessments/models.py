@@ -654,6 +654,8 @@ class QuestionMessage(UUIDTimeStampedModel):
     role = models.CharField(max_length=12, choices=Role.choices)
     content = models.TextField(max_length=8000)
     status = models.CharField(max_length=12, choices=Status.choices, default=Status.COMPLETED)
+    ai_consent_version_snapshot = models.CharField(max_length=32, blank=True)
+    ai_consent_granted_at_snapshot = models.DateTimeField(null=True, blank=True)
     citations = models.JSONField(default=list, blank=True)
     model_metadata = models.JSONField(default=dict, blank=True)
 

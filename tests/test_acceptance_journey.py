@@ -153,8 +153,9 @@ def test_guest_pathfinder_learning_claim_and_full_mock_recovery_journey(settings
         format="json",
     )
     assert thread.status_code == status.HTTP_201_CREATED
+    question_url = reverse("assessments:question-message", args=[thread.data["id"]])
     question = client.post(
-        reverse("assessments:question-message", args=[thread.data["id"]]),
+        question_url,
         {
             "content": "Why is the reviewed option correct?",
             "idempotency_key": "acceptance-follow-up-1",
@@ -162,8 +163,12 @@ def test_guest_pathfinder_learning_claim_and_full_mock_recovery_journey(settings
         format="json",
     )
     assert question.status_code == status.HTTP_202_ACCEPTED
-    learner.refresh_from_db()
-    assert learner.ai_tutor_consent_at is None
+    queued = OutboxEvent.objects.get(topic="assessment.question_message.created")
+    assert queued.payload["ai_consent"] == {
+        "eligible": False,
+        "version": "",
+        "granted_at": None,
+    }
     assert process_tutor_outbox() == {"seen": 1, "processed": 1, "failed": 0}
     tutor_run = TutorRun.objects.get(source_message_id=question.data["id"])
     assert tutor_run.status == TutorRunStatus.FALLBACK

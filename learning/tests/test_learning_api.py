@@ -15,6 +15,7 @@ from assessments.services import (
     start_attempt,
 )
 from assessments.tests.helpers import create_environment
+from curriculum.models import ExamCycle, ExamFamily
 from learning.models import (
     ActivityStatus,
     LearnerConceptState,
@@ -29,6 +30,7 @@ from learning.models import (
 )
 from learning.services import generate_study_plan
 from learning.tasks import process_assessment_outbox
+from question_bank.models import ItemVersion
 
 pytestmark = pytest.mark.django_db
 
@@ -96,6 +98,62 @@ def test_minimal_home_plan_progress_and_activity_lifecycle_api():
     assert PlanActivity.objects.get(id=skipped.data["skipped"]).status == ActivityStatus.SKIPPED
 
 
+def test_current_plan_ignores_an_earlier_current_cycle_from_another_exam_family():
+    environment = create_environment(total_questions=3, item_count=3, subject_count=1)
+    other_family = ExamFamily.objects.create(
+        code=f"neet-ug-{environment.exam_family.pk}",
+        name="NEET-UG",
+    )
+    other_start = timezone.now() + timezone.timedelta(days=1)
+    other_cycle = ExamCycle.objects.create(
+        exam_family=other_family,
+        code=f"neet-ug-cycle-{environment.exam_family.pk}",
+        name="NEET-UG test cycle",
+        starts_at=other_start,
+        ends_at=other_start + timezone.timedelta(hours=4),
+        is_published=True,
+    )
+    learner = Learner.objects.create()
+
+    response = client_for(learner).get(reverse("current-plan"))
+
+    assert response.status_code == status.HTTP_200_OK
+    assert str(response.data["exam_cycle"]) == str(environment.exam_cycle.pk)
+    assert not StudyPlan.objects.filter(learner=learner, exam_cycle=other_cycle).exists()
+
+
+def test_current_plan_and_next_action_roll_over_to_the_new_current_neet_pg_cycle():
+    environment = create_environment(total_questions=3, item_count=3, subject_count=1)
+    learner = Learner.objects.create()
+    client = client_for(learner)
+    original = client.get(reverse("current-plan"))
+    assert original.status_code == status.HTTP_200_OK
+    original_plan = StudyPlan.objects.get(pk=original.data["id"])
+
+    environment.exam_cycle.is_current = False
+    environment.exam_cycle.save(update_fields=["is_current", "updated_at"])
+    new_start = timezone.now() + timezone.timedelta(days=60)
+    new_cycle = ExamCycle.objects.create(
+        exam_family=environment.exam_family,
+        code=f"{environment.exam_cycle.code}-rollover",
+        name="NEET-PG rollover test cycle",
+        starts_at=new_start,
+        ends_at=new_start + timezone.timedelta(hours=4),
+        is_published=True,
+    )
+
+    current = client.get(reverse("current-plan"))
+    next_action = client.get(reverse("next-action"))
+
+    assert current.status_code == status.HTTP_200_OK
+    assert str(current.data["exam_cycle"]) == str(new_cycle.pk)
+    assert current.data["id"] != original.data["id"]
+    assert next_action.status_code == status.HTTP_200_OK
+    assert next_action.data["countdown"]["exam_cycle_id"] == str(new_cycle.pk)
+    original_plan.refresh_from_db()
+    assert original_plan.status == StudyPlanStatus.SUPERSEDED
+
+
 def test_learner_can_override_a_reversible_strategy_advisory():
     environment = create_environment(total_questions=3, item_count=3, subject_count=1)
     learner = Learner.objects.create()
@@ -156,6 +214,25 @@ def test_next_action_provision_is_server_curated_and_idempotently_linked_to_plan
     activity = PlanActivity.objects.get(id=first.data["activity"]["id"])
     assert activity.status == ActivityStatus.COMPLETED
     assert activity.events.filter(event_type="ASSESSMENT_COMPLETED").exists()
+
+
+def test_next_action_content_failure_uses_a_structured_safe_error_envelope():
+    create_environment(total_questions=8, item_count=10, subject_count=3)
+    ItemVersion.objects.filter(status=ItemVersion.Status.OPERATIONAL).update(
+        status=ItemVersion.Status.MEDICAL_REVIEW,
+        is_current=False,
+    )
+    learner = Learner.objects.create()
+    client = client_for(learner)
+    client.get(reverse("current-plan"))
+
+    response = client.post(reverse("next-action-provision"), {}, format="json")
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    assert set(response.data) == {"error"}
+    assert set(response.data["error"]) == {"status", "code", "detail"}
+    assert set(response.data["error"]["detail"]) == {"detail"}
+    assert "fresh operational items" in response.data["error"]["detail"]["detail"]
 
 
 def test_abandoning_a_curated_assessment_advances_the_visible_plan():

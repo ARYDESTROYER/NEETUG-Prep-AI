@@ -4,6 +4,7 @@ from datetime import timedelta
 import pytest
 from django.urls import reverse
 from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 from rest_framework import status
 from rest_framework.test import APIClient
 
@@ -92,6 +93,66 @@ def test_create_and_start_assessment_api_uses_scoped_learner_and_operational_for
     assert started.status_code == status.HTTP_200_OK
     assert started.data["status"] == "ACTIVE"
     assert started.data["current_section_id"]
+
+
+def test_assessment_creation_requires_a_bounded_resolved_idempotency_key():
+    environment = create_environment(total_questions=8, item_count=8)
+    learner = Learner.objects.create()
+    client = _client_for(learner)
+    url = reverse("assessments:assessment-create")
+    payload = {
+        "exam_cycle_id": str(environment.exam_cycle.pk),
+        "mode": AssessmentForm.Mode.PATHFINDER,
+        "question_count": 8,
+    }
+
+    missing = client.post(url, payload, format="json")
+    oversized = client.post(
+        url,
+        payload,
+        format="json",
+        HTTP_IDEMPOTENCY_KEY="x" * 129,
+    )
+    accepted = client.post(
+        url,
+        payload,
+        format="json",
+        HTTP_IDEMPOTENCY_KEY="x" * 128,
+    )
+
+    assert missing.status_code == status.HTTP_400_BAD_REQUEST
+    assert oversized.status_code == status.HTTP_400_BAD_REQUEST
+    assert accepted.status_code == status.HTTP_201_CREATED
+    assert Attempt.objects.filter(learner=learner).count() == 1
+
+
+def test_start_completed_attempt_is_idempotent_for_reload_recovery():
+    _environment, learner, _form, attempt, started_at = _active_attempt(question_count=1)
+    result = complete_attempt(
+        attempt_id=attempt.pk,
+        learner=learner,
+        now=started_at + timedelta(seconds=5),
+    )
+    client = _client_for(learner)
+
+    restarted = client.post(
+        reverse("assessments:assessment-start", args=[attempt.pk]),
+        {},
+        format="json",
+    )
+
+    assert restarted.status_code == status.HTTP_200_OK
+    assert restarted.data["id"] == str(attempt.pk)
+    assert restarted.data["status"] == Attempt.Status.COMPLETED
+    assert restarted.data["current_section_id"] is None
+    assert restarted.data["completed_at"]
+    assert (
+        OutboxEvent.objects.filter(
+            deduplication_key=f"assessment.attempt.completed:{attempt.pk}"
+        ).count()
+        == 1
+    )
+    assert str(result.attempt_id) == str(attempt.pk)
 
 
 def test_assessment_history_is_newest_first_paginated_and_safe():
@@ -271,6 +332,12 @@ def test_active_current_item_and_response_receipt_never_leak_answer_material():
     assert current.status_code == status.HTTP_200_OK
     assert current.data["stem"]
     assert len(current.data["options"]) == 4
+    wire_payload = current.json()
+    server_time = parse_datetime(wire_payload["server_time"])
+    deadline_at = parse_datetime(wire_payload["section"]["deadline_at"])
+    assert server_time is not None
+    assert deadline_at is not None
+    assert deadline_at > server_time
     forbidden = {"is_correct", "rationale", "explanation", "source_citation", "correct_option_id"}
     assert forbidden.isdisjoint(current.data)
     assert all(forbidden.isdisjoint(option) for option in current.data["options"])
@@ -323,7 +390,7 @@ def test_attempt_access_is_hidden_from_other_learners():
     )
 
 
-def test_result_review_report_and_question_thread_unlock_only_after_completion():
+def test_result_review_report_and_question_thread_unlock_only_after_completion(settings):
     _environment, learner, form, attempt, started_at = _active_attempt(question_count=2)
     client = _client_for(learner)
     result_url = reverse("assessments:assessment-result", args=[attempt.pk])
@@ -372,6 +439,16 @@ def test_result_review_report_and_question_thread_unlock_only_after_completion()
     assert report.data["status"] == "OPEN"
     thread = client.post(thread_url, {}, format="json")
     assert thread.status_code == status.HTTP_201_CREATED
+    settings.AI_CONSENT_VERSION = "assessment-api-v1"
+    learner.ai_tutor_consent_at = timezone.now()
+    learner.ai_tutor_consent_version = settings.AI_CONSENT_VERSION
+    learner.save(
+        update_fields=(
+            "ai_tutor_consent_at",
+            "ai_tutor_consent_version",
+            "updated_at",
+        )
+    )
     message = client.post(
         reverse("assessments:question-message", args=[thread.data["id"]]),
         {
@@ -519,6 +596,9 @@ def test_full_mock_create_reports_resumable_conflict_for_another_in_flight_mode(
     )
 
     assert response.status_code == status.HTTP_409_CONFLICT
+    assert response.data["detail"] == (
+        "Complete or abandon the current assessment before creating a full mock."
+    )
     assert response.data["attempt"]["id"] == str(attempt.pk)
     assert response.data["conflict"] == {
         "code": "IN_FLIGHT_ASSESSMENT",

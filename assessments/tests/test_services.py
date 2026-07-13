@@ -93,6 +93,27 @@ def test_missing_active_section_deadline_fails_with_domain_error():
         get_current_item(attempt_id=attempt.pk, learner=learner)
 
 
+def test_current_delivery_uses_the_exact_server_time_for_its_deadline_calculation():
+    _environment, learner, form, attempt = _assembled_attempt(total_questions=1)
+    started_at = timezone.now()
+    current_time = started_at + timedelta(seconds=7, microseconds=321_000)
+    start_attempt(attempt_id=attempt.pk, learner=learner, now=started_at)
+
+    delivery = get_current_item(
+        attempt_id=attempt.pk,
+        learner=learner,
+        now=current_time,
+    )
+
+    assert delivery.server_time == current_time
+    assert delivery.section_state.deadline_at == started_at + timedelta(
+        seconds=form.duration_seconds
+    )
+    assert delivery.remaining_seconds == int(
+        (delivery.section_state.deadline_at - delivery.server_time).total_seconds()
+    )
+
+
 def test_scoring_rejects_missing_attempt_timing_metadata():
     _environment, learner, _form, attempt = _assembled_attempt(total_questions=1)
     start_attempt(attempt_id=attempt.pk, learner=learner)
@@ -285,8 +306,10 @@ def test_scoring_exactly_handles_correct_wrong_and_omitted_and_emits_outbox():
     assert {item["outcome"] for item in review} == {"CORRECT", "INCORRECT", "OMITTED"}
     assert all(item["correct_option_id"] for item in review)
     assert all(item["explanation"] and item["source_citation"] for item in review)
-    with pytest.raises(InvalidAttemptState, match="not-started"):
-        start_attempt(attempt_id=attempt.pk, learner=learner)
+    completed_retry = start_attempt(attempt_id=attempt.pk, learner=learner)
+    assert completed_retry.pk == attempt.pk
+    assert completed_retry.status == Attempt.Status.COMPLETED
+    assert completed_retry.completed_at == result.attempt.completed_at
 
 
 def test_response_idempotency_is_stable_and_rejects_key_reuse_with_new_payload():

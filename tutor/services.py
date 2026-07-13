@@ -10,10 +10,12 @@ from django.conf import settings
 from django.db import transaction
 from openai import OpenAI
 
+from accounts.consent import current_ai_consent_grant
 from assessments.models import ItemReport, QuestionMessage
 from assessments.services.review import create_item_report
 from common.privacy import is_personal_medical_request, redact_personal_identifiers
 from tutor.models import TutorRun, TutorRunMode, TutorRunStatus
+from tutor.provider import request_structured_tutor_output
 from tutor.schemas import LessonSchema, TutorAnswerSchema
 
 QUESTION_INSTRUCTIONS = """You are a NEET-PG educational tutor. The item, reviewed answer key,
@@ -66,9 +68,7 @@ def ai_provider_allowed(learner: Any) -> bool:
     return bool(
         getattr(settings, "AI_TUTOR_ENABLED", False)
         and getattr(settings, "OPENAI_API_KEY", "")
-        and getattr(learner, "ai_tutor_consent_at", None)
-        and getattr(learner, "ai_tutor_consent_version", "")
-        == getattr(settings, "AI_CONSENT_VERSION", "")
+        and current_ai_consent_grant(learner) is not None
     )
 
 
@@ -100,19 +100,14 @@ def _options_payload(item_version: Any, form_item: Any) -> list[dict[str, Any]]:
     ]
 
 
-def _deterministic_question_answer(
-    item_version: Any, form_item: Any, learner_question: str
-) -> dict[str, Any]:
+def deterministic_question_fallback(input_payload: dict[str, Any]) -> dict[str, Any]:
+    options = input_payload.get("options", [])
     correct = next(
-        (
-            option
-            for option in _options_payload(item_version, form_item)
-            if option["is_reviewed_key"]
-        ),
+        (option for option in options if option.get("is_reviewed_key")),
         None,
     )
-    citations = _source_payload(item_version)
-    explanation = str(getattr(item_version, "explanation", "") or "").strip()
+    citations = list(input_payload.get("sources", []))
+    explanation = str(input_payload.get("reviewed_rationale", "") or "").strip()
     if not explanation:
         explanation = (
             "No reviewed explanation is available yet. This item has been routed to the editorial queue; "
@@ -131,7 +126,7 @@ def _deterministic_question_answer(
         "citations": citations,
         "answer_key_dispute": False,
         "safety_redirect": False,
-        "learner_question": learner_question,
+        "learner_question": str(input_payload.get("learner_question", "")),
     }
 
 
@@ -141,7 +136,10 @@ def _thread_history(thread: Any, *, exclude_message_id: Any = None) -> list[dict
         messages_query = messages_query.exclude(pk=exclude_message_id)
     messages = list(messages_query.order_by("-created_at")[:12])
     return [
-        {"role": message.role.lower(), "content": message.content[:4000]}
+        {
+            "role": message.role.lower(),
+            "content": redact_personal_identifiers(message.content[:4000]),
+        }
         for message in reversed(messages)
         if message.role in {QuestionMessage.Role.LEARNER, QuestionMessage.Role.ASSISTANT}
     ]
@@ -248,6 +246,7 @@ def answer_question(
     learner_question: str,
     source_message: QuestionMessage | None = None,
     client: OpenAI | None = None,
+    provider_consent_allowed: bool = True,
 ) -> TutorResult:
     payload: dict[str, Any]
     personal_medical_request = is_personal_medical_request(learner_question)
@@ -275,7 +274,7 @@ def answer_question(
             )
     item_version = thread.form_item.item_version
     sources = _source_payload(item_version)
-    provider_allowed = ai_provider_allowed(learner)
+    provider_allowed = provider_consent_allowed and ai_provider_allowed(learner)
     input_payload = {
         "item_version_id": str(item_version.id),
         "stem": item_version.stem,
@@ -333,7 +332,7 @@ def answer_question(
         return TutorResult(str(run.id), run.status, payload, [])
 
     if not provider_allowed or not sources:
-        payload = _deterministic_question_answer(item_version, thread.form_item, learner_question)
+        payload = deterministic_question_fallback(input_payload)
         citations = list(payload.get("citations", []))
         run.status = TutorRunStatus.FALLBACK
         run.output = payload
@@ -349,47 +348,16 @@ def answer_question(
 
     started = time.monotonic()
     try:
-        client = client or OpenAI(
-            api_key=str(getattr(settings, "OPENAI_API_KEY", "")),
-            timeout=float(getattr(settings, "OPENAI_TIMEOUT_SECONDS", 60)),
-            max_retries=1,
-        )
-        response = client.responses.parse(
-            model=str(getattr(settings, "OPENAI_MODEL", "")),
+        provider_response = request_structured_tutor_output(
             instructions=QUESTION_INSTRUCTIONS,
-            input=json.dumps(input_payload, separators=(",", ":")),
-            text_format=TutorAnswerSchema,
-            safety_identifier=safety_identifier(learner.id),
-            store=bool(getattr(settings, "OPENAI_STORE", False)),
+            input_payload=input_payload,
+            schema=TutorAnswerSchema,
+            safety_id=safety_identifier(learner.id),
             max_output_tokens=900,
+            client=client,
         )
-        parsed = response.output_parsed
-        if parsed is None:
-            raise ValueError("OpenAI returned no parsed tutor output")
-        payload = parsed.model_dump()
-        payload["citations"] = canonicalize_citations(payload["citations"], sources)
-        run.status = (
-            TutorRunStatus.REVIEW_REQUIRED
-            if payload["answer_key_dispute"]
-            else TutorRunStatus.COMPLETED
-        )
-        run.requires_editorial_review = payload["answer_key_dispute"]
-        run.output = payload
-        run.citations = payload["citations"]
-        usage = getattr(response, "usage", None)
-        run.input_tokens = getattr(usage, "input_tokens", None)
-        run.output_tokens = getattr(usage, "output_tokens", None)
-        run.latency_ms = int((time.monotonic() - started) * 1000)
-        _commit_question_result(
-            thread=thread,
-            learner_question=learner_question,
-            run=run,
-            payload=payload,
-            persist_learner_message=source_message is None,
-        )
-        return TutorResult(str(run.id), run.status, payload, payload["citations"])
     except Exception as exc:
-        payload = _deterministic_question_answer(item_version, thread.form_item, learner_question)
+        payload = deterministic_question_fallback(input_payload)
         citations = list(payload.get("citations", []))
         run.status = TutorRunStatus.FALLBACK
         run.error_code = type(exc).__name__[:64]
@@ -404,6 +372,27 @@ def answer_question(
             persist_learner_message=source_message is None,
         )
         return TutorResult(str(run.id), run.status, payload, citations)
+    payload = provider_response.parsed.model_dump()
+    payload["citations"] = canonicalize_citations(payload["citations"], sources)
+    run.status = (
+        TutorRunStatus.REVIEW_REQUIRED
+        if payload["answer_key_dispute"]
+        else TutorRunStatus.COMPLETED
+    )
+    run.requires_editorial_review = payload["answer_key_dispute"]
+    run.output = payload
+    run.citations = payload["citations"]
+    run.input_tokens = provider_response.input_tokens
+    run.output_tokens = provider_response.output_tokens
+    run.latency_ms = int((time.monotonic() - started) * 1000)
+    _commit_question_result(
+        thread=thread,
+        learner_question=learner_question,
+        run=run,
+        payload=payload,
+        persist_learner_message=source_message is None,
+    )
+    return TutorResult(str(run.id), run.status, payload, payload["citations"])
 
 
 def adapt_lesson(*, learner: Any, activity: Any, client: OpenAI | None = None) -> TutorResult:
@@ -488,34 +477,14 @@ def adapt_lesson(*, learner: Any, activity: Any, client: OpenAI | None = None) -
 
     started = time.monotonic()
     try:
-        client = client or OpenAI(
-            api_key=str(getattr(settings, "OPENAI_API_KEY", "")),
-            timeout=float(getattr(settings, "OPENAI_TIMEOUT_SECONDS", 60)),
-            max_retries=1,
-        )
-        response = client.responses.parse(
-            model=str(getattr(settings, "OPENAI_MODEL", "")),
+        provider_response = request_structured_tutor_output(
             instructions=LESSON_INSTRUCTIONS,
-            input=json.dumps(input_payload, separators=(",", ":")),
-            text_format=LessonSchema,
-            safety_identifier=safety_identifier(learner.id),
-            store=bool(getattr(settings, "OPENAI_STORE", False)),
+            input_payload=input_payload,
+            schema=LessonSchema,
+            safety_id=safety_identifier(learner.id),
             max_output_tokens=1200,
+            client=client,
         )
-        parsed = response.output_parsed
-        if parsed is None:
-            raise ValueError("OpenAI returned no parsed lesson")
-        payload = parsed.model_dump()
-        payload["deeper_links"] = canonicalize_citations(payload["deeper_links"], links)
-        run.status = TutorRunStatus.COMPLETED
-        run.output = payload
-        run.citations = payload["deeper_links"]
-        usage = getattr(response, "usage", None)
-        run.input_tokens = getattr(usage, "input_tokens", None)
-        run.output_tokens = getattr(usage, "output_tokens", None)
-        run.latency_ms = int((time.monotonic() - started) * 1000)
-        run.save()
-        return TutorResult(str(run.id), run.status, payload, payload["deeper_links"])
     except Exception as exc:
         payload = {
             "title": input_payload["approved_title"],
@@ -534,3 +503,13 @@ def adapt_lesson(*, learner: Any, activity: Any, client: OpenAI | None = None) -
         run.citations = links
         run.save()
         return TutorResult(str(run.id), run.status, payload, links)
+    payload = provider_response.parsed.model_dump()
+    payload["deeper_links"] = canonicalize_citations(payload["deeper_links"], links)
+    run.status = TutorRunStatus.COMPLETED
+    run.output = payload
+    run.citations = payload["deeper_links"]
+    run.input_tokens = provider_response.input_tokens
+    run.output_tokens = provider_response.output_tokens
+    run.latency_ms = int((time.monotonic() - started) * 1000)
+    run.save()
+    return TutorResult(str(run.id), run.status, payload, payload["deeper_links"])

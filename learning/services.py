@@ -515,7 +515,14 @@ _CONCEPT_STAGE_RANK: dict[str, int] = {
     ActivityType.DUE_REVIEW: 3,
     ActivityType.REMEDIATION_CHECK: 4,
     ActivityType.TARGETED_TEST: 5,
-    ActivityType.SENTINEL_TEST: 6,
+}
+
+_INTENSIVE_REMEDIATION_ACTIVITIES: set[str] = {
+    ActivityType.LESSON,
+    ActivityType.GUIDED_PRACTICE,
+    ActivityType.DUE_REVIEW,
+    ActivityType.REMEDIATION_CHECK,
+    ActivityType.TARGETED_TEST,
 }
 
 _INDIVISIBLE_ASSESSMENTS: set[str] = {
@@ -625,9 +632,22 @@ def _preserve_pending_activities(
     return preserved
 
 
-def _activity_key(activity: dict[str, Any]) -> tuple[Any, ...]:
+def _activity_concept(activity: dict[str, Any]) -> Concept | None:
     state = activity.get("state")
-    concept = activity.get("concept") or (state.concept if state else None)
+    return activity.get("concept") or (state.concept if state else None)
+
+
+def _is_intensive_remediation_activity(activity: dict[str, Any]) -> bool:
+    metadata = activity.get("metadata", {})
+    original_type = metadata.get("original_activity_type")
+    return (
+        activity["type"] in _INTENSIVE_REMEDIATION_ACTIVITIES
+        or original_type in _INTENSIVE_REMEDIATION_ACTIVITIES
+    )
+
+
+def _activity_key(activity: dict[str, Any]) -> tuple[Any, ...]:
+    concept = _activity_concept(activity)
     subject = activity.get("subject")
     return (
         activity["type"],
@@ -868,16 +888,60 @@ def generate_study_plan(
         now=now,
     )
     activities.extend(preserved)
-    active_decisions = {
-        decision.concept_id: decision
-        for decision in StagnationDecision.objects.filter(
+    active_decision_rows = list(
+        StagnationDecision.objects.filter(
             learner=learner,
             exam_cycle=exam_cycle,
             action=StagnationAction.DEPRIORITIZE,
             active=True,
             user_overridden=False,
         )
+        .select_related("concept", "subject")
+        .order_by("created_at", "pk")
+    )
+    active_decisions = {
+        decision.concept_id: decision
+        for decision in active_decision_rows
+        if decision.concept_id is not None
     }
+    deprioritized_concept_ids = set(active_decisions)
+    activities = [
+        activity
+        for activity in activities
+        if not (
+            _is_intensive_remediation_activity(activity)
+            and getattr(_activity_concept(activity), "pk", None) in deprioritized_concept_ids
+        )
+    ]
+    for decision_rank, decision in enumerate(active_decision_rows):
+        base_day = min(decision_rank, horizon_days - 1)
+        activities.extend(
+            [
+                {
+                    "day": base_day,
+                    "type": ActivityType.STRATEGY_ADVISORY,
+                    "minutes": 3,
+                    "concept": decision.concept,
+                    "subject": decision.subject,
+                    "rationale": decision.rationale,
+                    "metadata": {"stagnation_decision_id": str(decision.pk)},
+                },
+                {
+                    "day": min(
+                        base_day + decision.sentinel_interval_days,
+                        horizon_days - 1,
+                    ),
+                    "type": ActivityType.SENTINEL_TEST,
+                    "minutes": min(8, plan.target_minutes_per_day),
+                    "concept": decision.concept,
+                    "subject": decision.subject,
+                    "rationale": (
+                        "A small sentinel check ensures this deprioritized area is not forgotten."
+                    ),
+                    "metadata": {"stagnation_decision_id": str(decision.pk)},
+                },
+            ]
+        )
 
     if not states:
         activities.append(
@@ -903,34 +967,9 @@ def generate_study_plan(
         ][:3]
         for rank, (_, state, weight, _) in enumerate(selected):
             subject = state.concept.topic.subject
-            decision = active_decisions.get(state.concept_id)
+            concept_decision = active_decisions.get(state.concept_id)
             base_day = min(rank, horizon_days - 1)
-            if decision:
-                activities.extend(
-                    [
-                        {
-                            "day": base_day,
-                            "type": ActivityType.STRATEGY_ADVISORY,
-                            "minutes": 3,
-                            "state": state,
-                            "subject": subject,
-                            "rationale": decision.rationale,
-                            "metadata": {"stagnation_decision_id": str(decision.pk)},
-                        },
-                        {
-                            "day": min(
-                                base_day + decision.sentinel_interval_days,
-                                horizon_days - 1,
-                            ),
-                            "type": ActivityType.SENTINEL_TEST,
-                            "minutes": 8,
-                            "state": state,
-                            "subject": subject,
-                            "rationale": "A small sentinel check ensures this deprioritized area is not forgotten.",
-                            "metadata": {"stagnation_decision_id": str(decision.pk)},
-                        },
-                    ]
-                )
+            if concept_decision:
                 continue
             expected_questions_estimate = float(weight.expected_questions) if weight else None
             resource = approved_resource_for(state.concept)
@@ -1008,8 +1047,7 @@ def generate_study_plan(
     monotonic_activities: list[dict[str, Any]] = []
     seen: set[tuple[Any, ...]] = set()
     for activity in activities:
-        activity_state: Any = activity.get("state")
-        concept = activity.get("concept") or (activity_state.concept if activity_state else None)
+        concept = _activity_concept(activity)
         stage = _CONCEPT_STAGE_RANK.get(activity["type"])
         if (
             stage

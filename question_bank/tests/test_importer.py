@@ -36,7 +36,7 @@ def test_import_is_idempotent_and_defaults_to_draft(seeded_curriculum):
     assert version.options.filter(is_correct=True).count() == 1
 
 
-def test_explicit_complete_review_metadata_can_import_operational(seeded_curriculum):
+def test_import_cannot_fabricate_human_approvals_or_operational_content(seeded_curriculum):
     record = first_sample()
     reviewed_at = "2026-07-12T10:00:00+05:30"
     record["status"] = "OPERATIONAL"
@@ -59,15 +59,13 @@ def test_explicit_complete_review_metadata_can_import_operational(seeded_curricu
 
     result = import_records([record])
 
-    assert result.created == 1
-    version = ItemVersion.objects.operational().get()
-    assert version.status == ItemVersion.Status.OPERATIONAL
-    assert version.is_current
+    assert result.failed == 1
+    assert "Source approvals cannot be imported" in result.errors[0]["error"]
+    assert Item.objects.count() == 0
+    assert ItemVersion.objects.operational().count() == 0
 
 
-def test_reviewed_reimport_advances_pending_source_and_creates_operational_revision(
-    seeded_curriculum,
-):
+def test_review_metadata_cannot_create_a_revision_or_change_review_state(seeded_curriculum):
     draft = first_sample()
     assert import_records([draft]).created == 1
     reviewed = copy.deepcopy(draft)
@@ -92,9 +90,28 @@ def test_reviewed_reimport_advances_pending_source_and_creates_operational_revis
 
     result = import_records([reviewed])
 
-    assert result.revised == 1
-    assert ItemVersion.objects.count() == 2
-    assert ItemVersion.objects.operational().get().version_number == 2
+    assert result.failed == 1
+    assert ItemVersion.objects.count() == 1
+    version = ItemVersion.objects.get()
+    assert version.status == ItemVersion.Status.DRAFT
+    assert version.medical_review_status == "PENDING"
+
+
+def test_item_review_metadata_is_rejected_even_when_source_is_pending(seeded_curriculum):
+    record = first_sample()
+    record["reviews"] = {
+        "medical": {
+            "status": "APPROVED",
+            "reviewer": "Untrusted payload identity",
+            "reviewed_at": "2026-07-12T10:00:00+05:30",
+        }
+    }
+
+    result = import_records([record])
+
+    assert result.failed == 1
+    assert "Human review decisions cannot be imported" in result.errors[0]["error"]
+    assert Item.objects.count() == 0
 
 
 def test_importer_rejects_string_booleans_and_out_of_range_difficulty(seeded_curriculum):
@@ -184,6 +201,33 @@ def test_jsonl_import_streams_and_is_idempotent(seeded_curriculum, tmp_path):
     assert second.skipped == 1
 
 
+def test_dry_run_reports_row_outcomes_without_writing_any_content(seeded_curriculum):
+    valid = first_sample()
+    invalid = first_sample()
+    invalid["external_id"] = "SAMPLE-INVALID-DRY-RUN"
+    invalid["options"][1]["is_correct"] = True
+
+    result = import_records([valid, invalid], dry_run=True)
+
+    assert result.dry_run is True
+    assert result.created == 1
+    assert result.failed == 1
+    assert result.errors[0]["index"] == 2
+    assert "CORRECT_OPTION_COUNT" in result.errors[0]["error"]
+    assert Item.objects.count() == 0
+    assert ItemVersion.objects.count() == 0
+
+
+def test_dry_run_preserves_within_batch_idempotency_semantics(seeded_curriculum):
+    record = first_sample()
+
+    result = import_records([record, copy.deepcopy(record)], dry_run=True)
+
+    assert result.created == 1
+    assert result.skipped == 1
+    assert Item.objects.count() == 0
+
+
 def test_json_management_command_imports_and_reports_failures(seeded_curriculum, tmp_path, capsys):
     valid_path = tmp_path / "bank.json"
     valid_path.write_text(json.dumps([first_sample()]), encoding="utf-8")
@@ -201,6 +245,16 @@ def test_json_management_command_imports_and_reports_failures(seeded_curriculum,
     invalid_path.write_text(json.dumps([invalid]), encoding="utf-8")
     with pytest.raises(CommandError, match="failed validation"):
         call_command("import_question_bank", invalid_path, verbosity=0)
+
+
+def test_json_management_command_dry_run_writes_nothing(seeded_curriculum, tmp_path, capsys):
+    path = tmp_path / "bank.json"
+    path.write_text(json.dumps([first_sample()]), encoding="utf-8")
+
+    call_command("import_question_bank", path, dry_run=True, verbosity=0)
+
+    assert '"dry_run": true' in capsys.readouterr().out
+    assert Item.objects.count() == 0
 
 
 def test_sample_catalog_imports_one_draft_per_subject():

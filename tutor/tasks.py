@@ -7,9 +7,23 @@ from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
+from accounts.consent import ai_consent_matches_snapshot
 from assessments.models import Attempt, OutboxEvent, QuestionMessage, QuestionThread
 from tutor.models import TutorRun
 from tutor.services import answer_question
+
+
+def _event_matches_consent_snapshot(event: OutboxEvent, message: QuestionMessage) -> bool:
+    consent = event.payload.get("ai_consent") if isinstance(event.payload, dict) else None
+    if not isinstance(consent, dict):
+        return False
+    granted_at = message.ai_consent_granted_at_snapshot
+    return bool(
+        consent.get("eligible") is True
+        and granted_at is not None
+        and consent.get("version") == message.ai_consent_version_snapshot
+        and consent.get("granted_at") == granted_at.isoformat()
+    )
 
 
 @shared_task
@@ -54,11 +68,19 @@ def process_tutor_outbox(batch_size: int = 25) -> dict[str, int]:
                 raise ValueError("Only learner messages may request a tutor response.")
             if message.thread.attempt.status != Attempt.Status.COMPLETED:
                 raise ValueError("Tutor messages require a completed assessment.")
+            provider_consent_allowed = _event_matches_consent_snapshot(
+                event, message
+            ) and ai_consent_matches_snapshot(
+                message.thread.learner,
+                version=message.ai_consent_version_snapshot,
+                granted_at=message.ai_consent_granted_at_snapshot,
+            )
             answer_question(
                 learner=message.thread.learner,
                 thread=message.thread,
                 learner_question=message.content,
                 source_message=message,
+                provider_consent_allowed=provider_consent_allowed,
             )
             OutboxEvent.objects.filter(pk=event_id, processed_at__isnull=True).update(
                 processed_at=timezone.now(),

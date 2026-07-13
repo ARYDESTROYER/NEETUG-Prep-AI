@@ -1,8 +1,10 @@
-# NEET-PG Prep AI Backend
+# Clarity NEET-PG Preparation Platform
 
-An adaptive examination and learning backend for NEET-PG. It gives each learner one clear next action, continually measures weak concepts, builds a visible study path, preserves broad syllabus coverage, and keeps a full mock available at all times.
+An adaptive examination and learning platform for NEET-PG. It gives each learner one clear next action, continually measures weak concepts, builds a visible study path, preserves broad syllabus coverage, and keeps a full mock available at all times.
 
-This repository currently contains the backend only; no frontend is included. The API contract can be integrated by a web or mobile client after the automated acceptance gates pass, but the product is not learner-launch-ready until reviewed medical questions and resources are imported.
+The governed Django API, workers, migrations, and tests live at the repository root. The learner-facing application is a deliberately replaceable unit under [`web/`](web/): deleting that directory leaves the backend build, migrations, workers, tests, readiness, and HTTP API intact. A future client should integrate only through the documented API rather than importing backend internals.
+
+The implementation is code-complete for development and private staging, but it is not learner-launch-ready until reviewed medical questions and resources are imported and the human release gates below are completed.
 
 ## What is implemented
 
@@ -20,6 +22,8 @@ This repository currently contains the backend only; no frontend is included. Th
 - Transactional outboxes for completed/abandoned attempts, tutor work, and editorial reports, processed by Celery with retry.
 - A governed content pipeline with rights, source, medical, item-writing, and editorial review gates. AI-raised disputes remain pending until staff adjudication; an upheld dispute then atomically quarantines the item, invalidates contributed evidence, reconciles strategy decisions, locks forecasts, and refreshes safe plans.
 - OpenAPI documentation, PostgreSQL/pgvector, Valkey, Docker, CI, linting, security scanning, and automated tests.
+- An isolated responsive web client covering the landing page, guest Pathfinder, account flows, one-next-action dashboard, lessons, assessments, full mocks, result review and question follow-ups, plan, progress, mistakes, and settings.
+- A same-origin web gateway that keeps opaque learner tokens in an `HttpOnly` cookie, injects authorization server-side, rejects cross-origin writes, and never ships an OpenAI key to the browser.
 
 ## Current NEET-PG contract
 
@@ -52,7 +56,9 @@ Actual recalled NEET-PG questions, “memory-based PYQs,” and content with unc
 
 ## Local setup
 
-Requirements: Python 3.11+, [`uv`](https://docs.astral.sh/uv/), and optionally Docker.
+Requirements: Python 3.11+, [`uv`](https://docs.astral.sh/uv/), Node.js 22.13+ for the optional web client, and optionally Docker.
+
+Start the backend:
 
 ```bash
 cp .env.example .env
@@ -60,6 +66,15 @@ uv sync --all-groups
 uv run python manage.py migrate
 uv run python manage.py seed_neetpg
 uv run python manage.py runserver
+```
+
+In a second terminal, start the replaceable web client:
+
+```bash
+cd web
+cp .env.example .env.local
+npm ci
+npm run dev
 ```
 
 Useful local URLs:
@@ -70,6 +85,7 @@ Useful local URLs:
 - Schema/startup check: `http://localhost:8000/health/startup/`
 - Learner-traffic readiness: `http://localhost:8000/health/ready/`
 - Staff administration: `http://localhost:8000/admin/`
+- Learner web app: `http://localhost:3000/`
 
 The default local database is SQLite. Production requires PostgreSQL and shared Valkey/Redis; startup fails closed if production is configured with SQLite, no cache, or no secret. The liveness endpoint checks only the API process. Startup verifies the database and complete migration plan. Readiness additionally requires the current published NEET-PG configuration, cache access, enough governed operational content (180 items by default), and a healthy outbox backlog. A default synthetic-only seed therefore reports `503 not_ready` by design.
 
@@ -96,6 +112,12 @@ docker compose up --build
 docker compose exec api uv run --no-sync python manage.py seed_neetpg
 ```
 
+That command starts the backend stack only. Include the optional, removable web profile with:
+
+```bash
+docker compose --profile web up --build
+```
+
 Compose runs migrations through a one-shot service before starting the API, worker, or scheduler.
 
 The stack runs:
@@ -105,6 +127,7 @@ The stack runs:
 - Valkey
 - Celery worker
 - Celery Beat scheduler
+- Optional learner web client on port 3000 when the `web` profile is enabled
 
 The image runs as a non-root `app` user and keeps its virtual environment outside the bind-mounted source tree.
 
@@ -226,10 +249,29 @@ The stagnation rule does not silently “give up” on a subject. It reduces int
 Import JSON or streaming JSONL with:
 
 ```bash
+uv run python manage.py import_question_bank path/to/bank.jsonl --dry-run
 uv run python manage.py import_question_bank path/to/bank.jsonl --stop-on-error
 ```
 
-The importer is idempotent by external ID/version and returns created, revised, skipped, failed, and gate-blocked counts. Promotion to `OPERATIONAL` still requires all independent review fields and valid rights/source records.
+The importer is idempotent by immutable payload hash, creates a new draft revision when governed content changes, reports row-level errors, and returns created, revised, skipped, failed, and gate-blocked counts. A dry run exercises the same batch/revision logic inside a rolled-back transaction. Import files cannot set reviewer identities, approval timestamps, review outcomes, or serving status.
+
+Human decisions are explicit, append-only and idempotent. Source editorial/rights review and item clinical/item-writing/citation/rights review are recorded separately; clinical and item-writing approval require distinct named reviewers. Only a version that passes every structural, provenance, rights, and audited review gate can be promoted:
+
+```bash
+uv run python manage.py review_question_content --source-id SOURCE_UUID --gate SOURCE_EDITORIAL --decision APPROVED --reviewer editor@example.org --notes "Citation and provenance checked" --idempotency-key source-editorial-001
+uv run python manage.py review_question_content --item-version-id VERSION_UUID --gate MEDICAL --decision APPROVED --reviewer clinician@example.org --notes "Clinical correctness checked" --idempotency-key item-medical-001
+uv run python manage.py promote_question_version VERSION_UUID
+```
+
+Run readiness and psychometric operations without exposing questions or silently changing serving state:
+
+```bash
+uv run python manage.py report_content_readiness --fail-not-ready
+uv run python manage.py calibrate_question_bank --min-responses 30 --operator psychometrics@example.org --dry-run
+uv run python manage.py calibrate_question_bank --min-responses 30 --operator psychometrics@example.org
+```
+
+Calibration creates immutable evidence-fingerprinted snapshots from completed responses. It only considers governed field-test/operational original or rights-cleared content and never promotes a draft, synthetic scaffold, or any other item. See `docs/content-operations-and-calibration.md` for the complete operator workflow and remaining human release gates.
 
 Staff-only diagnostics are available at:
 
@@ -238,7 +280,7 @@ Staff-only diagnostics are available at:
 
 They expose aggregate/gate data, never stems or answer keys.
 
-The stats response includes Pathfinder/full-mock readiness, the configured operational minimum, governed operational counts by subject, and the number of approved operational learning resources.
+The stats response includes Pathfinder/full-mock readiness, the configured operational minimum, governed operational counts by subject, approved operational learning resources, editorial-weightage deficits, concept coverage, and calibration coverage.
 
 ## Background work
 
@@ -253,13 +295,19 @@ Beat processes assessment learning updates, tutor replies, editorial reports, ex
 
 ## Verification
 
-Run the complete local gate:
+Run the complete backend gate, which deliberately does not depend on `web/`:
 
 ```bash
 make check
 ```
 
-This includes Ruff lint/format checks, parallel pytest with branch coverage, production-source MyPy, lock and migration-drift checks, OpenAPI validation, production-style Django deployment checks, Bandit, and a locked dependency vulnerability audit. Additional useful commands:
+This includes Ruff lint/format checks, parallel pytest with branch coverage, production-source MyPy, lock and migration-drift checks, OpenAPI validation, production-style Django deployment checks, Bandit, and a locked dependency vulnerability audit. When the frontend is present, run both independent gates with:
+
+```bash
+make check-all
+```
+
+The web gate performs a production build, ESLint, TypeScript checking, rendered-route and API-gateway tests, and a production-dependency audit. Additional useful commands:
 
 ```bash
 uv lock --check
@@ -268,7 +316,7 @@ uv run python manage.py spectacular --file /tmp/neetpg-schema.yaml --validate
 docker compose config
 ```
 
-CI runs the suite on Python 3.11, 3.12, and 3.13, repeats it against PostgreSQL 17/pgvector, and executes the full quality/security gate separately.
+CI runs the suite on Python 3.11, 3.12, and 3.13, repeats it against PostgreSQL 17/pgvector, executes the backend quality/security gate, and runs the isolated web gate only when `web/package-lock.json` exists.
 
 ## Production launch gates
 
@@ -284,6 +332,6 @@ Code completion is not the same as safe medical launch. Before serving learners:
 
 ## Documentation
 
-The research rationale, source record, architecture, data model, psychometric choices, content-rights constraints, API design, and phased product contract are in [docs/backend-research-and-architecture.md](docs/backend-research-and-architecture.md).
+The research rationale, source record, architecture, data model, psychometric choices, content-rights constraints, API design, and phased product contract are in [docs/backend-research-and-architecture.md](docs/backend-research-and-architecture.md). The governed editorial/calibration workflow is in [docs/content-operations-and-calibration.md](docs/content-operations-and-calibration.md), and the disposable frontend boundary is specified in [web/README.md](web/README.md).
 
 Development decisions and verification history are appended to [journal.md](journal.md). Repository agents are instructed through [agents.md](agents.md), and [claude.md](claude.md) intentionally contains only `@agents.md`.

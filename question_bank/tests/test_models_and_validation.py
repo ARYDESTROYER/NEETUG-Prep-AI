@@ -4,11 +4,11 @@ import copy
 
 import pytest
 from django.core.exceptions import ValidationError
-from django.utils import timezone
 
 from question_bank.data.sample_catalog import sample_records
-from question_bank.models import ContentSource, ItemVersion, ReviewStatus
+from question_bank.models import ItemVersion
 from question_bank.services.importer import import_records
+from question_bank.services.review import review_content_source, review_item_version
 from question_bank.services.validation import (
     create_revision,
     promote_to_operational,
@@ -22,18 +22,33 @@ def _approved_version():
     record = copy.deepcopy(next(sample_records()))
     assert import_records([record]).created == 1
     version = ItemVersion.objects.select_related("source", "item").get()
-    now = timezone.now()
-    source = version.source
-    source.approval_status = ReviewStatus.APPROVED
-    source.rights_status = ContentSource.RightsStatus.APPROVED
-    source.reviewed_by = "Editorial reviewer"
-    source.reviewed_at = now
-    source.save()
-    for prefix in ("medical", "item_writing", "source", "rights"):
-        setattr(version, f"{prefix}_review_status", ReviewStatus.APPROVED)
-        setattr(version, f"{prefix}_reviewer", f"{prefix} reviewer")
-        setattr(version, f"{prefix}_reviewed_at", now)
-    version.save()
+    for gate, reviewer in (
+        ("SOURCE_EDITORIAL", "Source editor"),
+        ("SOURCE_RIGHTS", "Rights reviewer"),
+    ):
+        review_content_source(
+            source_id=version.source_id,
+            gate=gate,
+            decision="APPROVED",
+            reviewer=reviewer,
+            notes=f"Verified {gate.lower()} evidence.",
+            idempotency_key=f"test-source-{version.pk}-{gate}",
+        )
+    for gate, reviewer in (
+        ("MEDICAL", "Clinical reviewer"),
+        ("ITEM_WRITING", "Item-writing reviewer"),
+        ("ITEM_SOURCE", "Citation reviewer"),
+        ("ITEM_RIGHTS", "Item rights reviewer"),
+    ):
+        review_item_version(
+            item_version_id=version.pk,
+            gate=gate,
+            decision="APPROVED",
+            reviewer=reviewer,
+            notes=f"Verified {gate.lower()} evidence.",
+            idempotency_key=f"test-item-{version.pk}-{gate}",
+        )
+    version.refresh_from_db()
     return version
 
 

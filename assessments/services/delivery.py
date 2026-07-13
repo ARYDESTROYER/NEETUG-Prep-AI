@@ -37,6 +37,7 @@ class CurrentDelivery:
     form_item: FormItem
     answer: AttemptAnswer
     section_state: AttemptSection
+    server_time: datetime
     remaining_seconds: int
     answered_count: int
     section_item_count: int
@@ -138,6 +139,8 @@ def start_attempt(
     now: datetime | None = None,
 ) -> Attempt:
     attempt = _locked_attempt(attempt_id=attempt_id, learner=learner)
+    if attempt.status == Attempt.Status.COMPLETED:
+        return attempt
     if attempt.status == Attempt.Status.ACTIVE:
         _sync_section_timers(attempt, now=now or timezone.now())
         return attempt
@@ -270,6 +273,7 @@ def get_current_item(
         form_item=form_item,
         answer=answer,
         section_state=active,
+        server_time=current_time,
         remaining_seconds=max(0, int((deadline - current_time).total_seconds())),
         answered_count=answered_count,
         section_item_count=len(form_items),

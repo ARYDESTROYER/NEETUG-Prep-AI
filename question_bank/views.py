@@ -19,6 +19,7 @@ from question_bank.services.editorial import (
     EditorialAdjudicationNotFound,
     adjudicate_answer_key_dispute,
 )
+from question_bank.services.reporting import content_readiness_report
 from question_bank.services.validation import validate_item_version
 
 
@@ -94,6 +95,7 @@ class QuestionBankStatsView(APIView):
                     "full_mock_ready": operational_total >= minimum_required,
                     "readiness_threshold_met": operational_total >= minimum_required,
                 },
+                "coverage_readiness": content_readiness_report(),
                 "sources": ContentSource.objects.count(),
                 "versions_by_status": status_counts,
                 "versions_by_subject": [

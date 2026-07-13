@@ -78,6 +78,34 @@ services:
       start_period: 20s
       retries: 5
 
+  web:
+    image: node:24-bookworm-slim
+    profiles: ["web"]
+    working_dir: /web
+    command: sh -c "npm ci && npm run dev -- --host 0.0.0.0"
+    environment:
+      BACKEND_API_BASE_URL: http://api:8000/api/v1/
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./web:/web
+      - web_node_modules:/web/node_modules
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))",
+        ]
+      interval: 15s
+      timeout: 5s
+      start_period: 45s
+      retries: 5
+
   worker:
     build: .
     command: uv run --no-sync celery -A config worker --loglevel=INFO
@@ -130,3 +158,4 @@ services:
 
 volumes:
   postgres_data:
+  web_node_modules:

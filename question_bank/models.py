@@ -7,7 +7,8 @@ from typing import Any
 
 from django.core.exceptions import ValidationError
 from django.db import models
-from django.db.models import Q
+from django.db.models import F, Q
+from django.utils import timezone
 
 from common.models import UUIDTimeStampedModel
 
@@ -712,3 +713,139 @@ class EditorialQueueEntry(UUIDTimeStampedModel):
                 name="qb_editorial_adjudication_coherent",
             ),
         ]
+
+
+class ContentReviewDecision(UUIDTimeStampedModel):
+    """Append-only evidence of an explicit human content-governance decision."""
+
+    class Gate(models.TextChoices):
+        MEDICAL = "MEDICAL", "Clinical correctness"
+        ITEM_WRITING = "ITEM_WRITING", "Item-writing quality"
+        ITEM_SOURCE = "ITEM_SOURCE", "Item source/citation"
+        ITEM_RIGHTS = "ITEM_RIGHTS", "Item rights"
+        SOURCE_EDITORIAL = "SOURCE_EDITORIAL", "Source editorial approval"
+        SOURCE_RIGHTS = "SOURCE_RIGHTS", "Source rights approval"
+
+    ITEM_GATES = (Gate.MEDICAL, Gate.ITEM_WRITING, Gate.ITEM_SOURCE, Gate.ITEM_RIGHTS)
+    SOURCE_GATES = (Gate.SOURCE_EDITORIAL, Gate.SOURCE_RIGHTS)
+
+    item_version: Any = models.ForeignKey(
+        ItemVersion,
+        on_delete=models.PROTECT,
+        related_name="review_decisions",
+        null=True,
+        blank=True,
+    )
+    source: Any = models.ForeignKey(
+        ContentSource,
+        on_delete=models.PROTECT,
+        related_name="review_decisions",
+        null=True,
+        blank=True,
+    )
+    gate: Any = models.CharField(max_length=24, choices=Gate.choices)
+    decision: Any = models.CharField(max_length=16, choices=ReviewStatus.choices)
+    reviewer: Any = models.CharField(max_length=255)
+    notes: Any = models.TextField()
+    idempotency_key: Any = models.CharField(max_length=128, unique=True)
+    request_fingerprint: Any = models.CharField(max_length=64)
+    decided_at: Any = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        ordering = ("-decided_at", "-created_at")
+        indexes = [
+            models.Index(fields=("item_version", "gate", "decided_at")),
+            models.Index(fields=("source", "gate", "decided_at")),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=(Q(item_version__isnull=False, source__isnull=True))
+                | (Q(item_version__isnull=True, source__isnull=False)),
+                name="qb_review_decision_one_target",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(
+                        item_version__isnull=False,
+                        gate__in=("MEDICAL", "ITEM_WRITING", "ITEM_SOURCE", "ITEM_RIGHTS"),
+                    )
+                    | Q(
+                        source__isnull=False,
+                        gate__in=("SOURCE_EDITORIAL", "SOURCE_RIGHTS"),
+                    )
+                ),
+                name="qb_review_decision_gate_target",
+            ),
+            models.CheckConstraint(
+                condition=Q(decision__in=(ReviewStatus.APPROVED, ReviewStatus.REJECTED)),
+                name="qb_review_decision_terminal",
+            ),
+        ]
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        if self.pk and type(self).objects.filter(pk=self.pk).exists():
+            raise ValidationError("Content review decisions are append-only.")
+        super().save(*args, **kwargs)
+
+    def delete(self, *args: Any, **kwargs: Any) -> tuple[int, dict[str, int]]:
+        raise ValidationError("Content review decisions are append-only.")
+
+
+class ItemCalibrationSnapshot(UUIDTimeStampedModel):
+    """Immutable classical-test-theory estimates derived from completed responses."""
+
+    item_version: Any = models.ForeignKey(
+        ItemVersion,
+        on_delete=models.PROTECT,
+        related_name="calibration_snapshots",
+    )
+    evidence_fingerprint: Any = models.CharField(max_length=64)
+    sample_size: Any = models.PositiveIntegerField()
+    correct_count: Any = models.PositiveIntegerField()
+    facility: Any = models.DecimalField(max_digits=6, decimal_places=5)
+    difficulty_estimate: Any = models.DecimalField(max_digits=6, decimal_places=5)
+    discrimination: Any = models.DecimalField(
+        max_digits=7,
+        decimal_places=6,
+        null=True,
+        blank=True,
+    )
+    method: Any = models.CharField(max_length=80, default="ctt-exposure-facility-restscore-v1")
+    operator: Any = models.CharField(max_length=255)
+    item_status_snapshot: Any = models.CharField(max_length=24)
+    source_provenance_snapshot: Any = models.CharField(max_length=32)
+    calibrated_at: Any = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        ordering = ("-calibrated_at", "-created_at")
+        constraints = [
+            models.UniqueConstraint(
+                fields=("item_version", "evidence_fingerprint"),
+                name="qb_calibration_evidence_unique",
+            ),
+            models.CheckConstraint(
+                condition=Q(sample_size__gte=1) & Q(correct_count__lte=F("sample_size")),
+                name="qb_calibration_counts_coherent",
+            ),
+            models.CheckConstraint(
+                condition=Q(facility__gte=0) & Q(facility__lte=1),
+                name="qb_calibration_facility_range",
+            ),
+            models.CheckConstraint(
+                condition=Q(difficulty_estimate__gte=0) & Q(difficulty_estimate__lte=1),
+                name="qb_calibration_difficulty_range",
+            ),
+            models.CheckConstraint(
+                condition=Q(discrimination__isnull=True)
+                | (Q(discrimination__gte=-1) & Q(discrimination__lte=1)),
+                name="qb_calibration_discrimination_range",
+            ),
+        ]
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        if self.pk and type(self).objects.filter(pk=self.pk).exists():
+            raise ValidationError("Calibration snapshots are immutable.")
+        super().save(*args, **kwargs)
+
+    def delete(self, *args: Any, **kwargs: Any) -> tuple[int, dict[str, int]]:
+        raise ValidationError("Calibration snapshots are immutable.")

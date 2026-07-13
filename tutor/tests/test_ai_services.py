@@ -8,9 +8,10 @@ from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APIClient
 
+import tutor.services as tutor_services
 from accounts.models import Learner
 from accounts.services import delete_learner_data
-from assessments.models import ItemReport, OutboxEvent
+from assessments.models import ItemReport, OutboxEvent, QuestionMessage
 from assessments.models import TestForm as AssessmentForm
 from assessments.services import (
     assemble_test_form,
@@ -117,6 +118,11 @@ def test_structured_question_tutor_canonicalizes_citation_and_flags_key_dispute(
         answer_key_dispute=True,
     )
     client = FakeClient(parsed=parsed)
+    QuestionMessage.objects.create(
+        thread=thread,
+        role=QuestionMessage.Role.LEARNER,
+        content="Patient Rahul Sharma, email rahul@example.com, asked an earlier question.",
+    )
 
     result = answer_question(
         learner=learner,
@@ -195,6 +201,11 @@ def test_structured_question_tutor_canonicalizes_citation_and_flags_key_dispute(
     call = client.responses.calls[0]
     assert call["store"] is False
     assert call["safety_identifier"] != str(learner.id)
+    provider_input = call["input"]
+    assert "Rahul Sharma" not in provider_input
+    assert "rahul@example.com" not in provider_input
+    assert "[REDACTED_NAME]" in provider_input
+    assert "[REDACTED_EMAIL]" in provider_input
 
 
 def test_question_tutor_redirects_personal_care_and_falls_back_on_provider_error(settings):
@@ -223,6 +234,43 @@ def test_question_tutor_redirects_personal_care_and_falls_back_on_provider_error
     assert fallback.status == TutorRunStatus.FALLBACK
     assert fallback.payload["answer"]
     assert TutorRun.objects.get(id=fallback.run_id).error_code == "RuntimeError"
+
+
+def test_post_provider_processing_failure_remains_retryable(settings, monkeypatch):
+    settings.AI_TUTOR_ENABLED = True
+    settings.OPENAI_API_KEY = "test-only-key"
+    _environment, learner, thread = completed_thread()
+    parsed = TutorAnswerSchema(
+        answer="Controlled answer.",
+        misconception_or_gap="Controlled gap.",
+        next_check="Controlled next check.",
+        citations=[],
+    )
+    client = FakeClient(parsed=parsed)
+    source_message = QuestionMessage.objects.create(
+        thread=thread,
+        role=QuestionMessage.Role.LEARNER,
+        content="Explain the reviewed key.",
+    )
+
+    def fail_commit(**_kwargs):
+        raise RuntimeError("database write unavailable")
+
+    monkeypatch.setattr(tutor_services, "_commit_question_result", fail_commit)
+
+    with pytest.raises(RuntimeError, match="database write unavailable"):
+        answer_question(
+            learner=learner,
+            thread=thread,
+            learner_question=source_message.content,
+            source_message=source_message,
+            client=client,
+        )
+
+    run = TutorRun.objects.get(source_message=source_message)
+    assert run.status == TutorRunStatus.PENDING
+    assert run.output == {}
+    assert len(client.responses.calls) == 1
 
 
 def test_rejected_key_dispute_does_not_mutate_item_and_survives_learner_erasure():

@@ -8,6 +8,7 @@ from django.core.exceptions import ValidationError
 from django.db import transaction
 
 from question_bank.models import (
+    ContentReviewDecision,
     ContentSource,
     ItemConcept,
     ItemOption,
@@ -312,6 +313,39 @@ def validate_item_version(version: ItemVersion) -> ValidationReport:
         reviewed_at_field="rights_reviewed_at",
         code_prefix="RIGHTS_REVIEW",
     )
+
+    approved_item_gates = set(
+        ContentReviewDecision.objects.filter(
+            item_version=version,
+            decision=ReviewStatus.APPROVED,
+            gate__in=ContentReviewDecision.ITEM_GATES,
+        ).values_list("gate", flat=True)
+    )
+    approved_source_gates = set(
+        ContentReviewDecision.objects.filter(
+            source=version.source,
+            decision=ReviewStatus.APPROVED,
+            gate__in=ContentReviewDecision.SOURCE_GATES,
+        ).values_list("gate", flat=True)
+    )
+    for gate in ContentReviewDecision.ITEM_GATES:
+        if gate not in approved_item_gates:
+            _issue(
+                issues,
+                f"{gate}_AUDIT_MISSING",
+                f"An append-only {ContentReviewDecision.Gate(gate).label} approval is required.",
+                "review_decisions",
+                "GATE",
+            )
+    for gate in ContentReviewDecision.SOURCE_GATES:
+        if gate not in approved_source_gates:
+            _issue(
+                issues,
+                f"{gate}_AUDIT_MISSING",
+                f"An append-only {ContentReviewDecision.Gate(gate).label} approval is required.",
+                "source.review_decisions",
+                "GATE",
+            )
 
     return ValidationReport(tuple(issues))
 
