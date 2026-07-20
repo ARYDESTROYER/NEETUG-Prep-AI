@@ -318,6 +318,43 @@ def test_successful_catalog_audit_is_reused_only_for_the_same_database_generatio
     assert audit_calls == [component.audit_command, component.audit_command]
 
 
+def test_catalog_audit_still_runs_when_cache_read_is_unavailable(monkeypatch):
+    component = content_access._base_component()
+    audit_calls: list[str] = []
+    cache_receipts: list[tuple[str, str, int]] = []
+
+    class UnavailableReadCache:
+        def get(self, key: str):
+            raise RuntimeError("cache unavailable")
+
+        def set(self, key: str, value: str, *, timeout: int):
+            cache_receipts.append((key, value, timeout))
+
+    monkeypatch.setattr(content_access, "local_draft_preview_enabled", lambda: True)
+    monkeypatch.setattr(content_access, "_selected_release", lambda: component.release)
+    monkeypatch.setattr(content_access, "_components_for_release", lambda release: (component,))
+    monkeypatch.setattr(
+        content_access,
+        "_catalog_database_generation",
+        lambda components: "generation-a",
+    )
+    monkeypatch.setattr(content_access, "shared_cache", UnavailableReadCache())
+    monkeypatch.setattr(
+        content_access,
+        "call_command",
+        lambda command, **kwargs: audit_calls.append(command),
+    )
+
+    content_access.assert_local_preview_catalog_ready()
+
+    assert audit_calls == [component.audit_command]
+    assert len(cache_receipts) == 1
+    assert cache_receipts[0][1:] == (
+        "generation-a",
+        content_access.LOCAL_PREVIEW_AUDIT_CACHE_SECONDS,
+    )
+
+
 def test_successful_catalog_audit_is_not_reused_after_static_manifest_change(
     monkeypatch,
 ):

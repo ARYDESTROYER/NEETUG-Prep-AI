@@ -616,7 +616,14 @@ test("learner contract and route surface stay centralized and honest", async () 
   assert.doesNotMatch(routes[7], /gap_summary|learning_objectives|teaching_blocks|retrieval_check|source_links/);
   assert.match(api, /this\.status === 400 && this\.message\.toLowerCase\(\)\.includes\("fresh operational items"\)/);
   assert.match(api, /sendQuestion: \(threadId: string, content: string, requestKey: string\)/);
-  assert.match(api, /createFullMock: \(examCycleId: string, requestKey: string\)/);
+  assert.match(
+    api,
+    /createFullMock: \(examCycleId: string, requestKey: string, replaceAttemptId\?: string\)/,
+  );
+  assert.match(
+    api,
+    /\.\.\.\(replaceAttemptId \? \{ replace_attempt_id: replaceAttemptId \} : \{\}\)/,
+  );
   assert.match(api, /question_token=\$\{encodeURIComponent\(questionToken\)\}/);
   assert.doesNotMatch(api, /Object\.values\(data\)/);
   assert.match(api, /throw new ApiError\("You appear to be offline\.", 0, null\)/);

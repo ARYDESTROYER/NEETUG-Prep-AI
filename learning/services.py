@@ -2507,10 +2507,10 @@ def create_gated_forecast(learner: Any, exam_cycle: ExamCycle) -> ForecastSnapsh
         mock_half_80 = max(mock_median - mock_lower_80, mock_upper_80 - mock_median)
         mock_half_50 = mock_half_80 * (0.6745 / 1.2816)
         if mastery_ready and median is not None:
-            assert lower_50 is not None
-            assert upper_50 is not None
-            assert lower_80 is not None
-            assert upper_80 is not None
+            if lower_50 is None or upper_50 is None or lower_80 is None or upper_80 is None:
+                raise ExamConfigurationUnavailable(
+                    "Score forecasting could not derive mastery uncertainty bounds."
+                )
             blend_weight = float(calibration["blend_weight"])
             mastery_half_50 = max(median - float(lower_50), float(upper_50) - median)
             mastery_half_80 = max(median - float(lower_80), float(upper_80) - median)

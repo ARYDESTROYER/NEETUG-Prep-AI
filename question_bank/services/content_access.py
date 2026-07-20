@@ -576,11 +576,12 @@ def assert_local_preview_catalog_ready() -> None:
         generation=generation,
     )
     try:
-        if shared_cache.get(cache_key) == generation:
-            return
+        cached_generation = shared_cache.get(cache_key)
     except Exception:
         # Cache availability is a performance concern, never an integrity dependency.
-        pass
+        cached_generation = None
+    if cached_generation == generation:
+        return
 
     for component in components:
         try:

@@ -103,10 +103,11 @@ def _database_reconciliation() -> dict[str, object]:
         issue(f"unexpected item {unexpected}")
 
     first_record = next(iter(expected_records.values()), None)
-    if first_record is None or not isinstance(first_record.get("source"), dict):
+    if first_record is None:
         raise CommandError("Static O1 source payload is empty or malformed.")
-    expected_source = first_record["source"]
-    assert isinstance(expected_source, dict)
+    expected_source = first_record.get("source")
+    if not isinstance(expected_source, dict):
+        raise CommandError("Static O1 source payload is empty or malformed.")
     source = ContentSource.objects.filter(external_id=SOURCE_EXTERNAL_ID).first()
     if source is None:
         issue(f"missing content source {SOURCE_EXTERNAL_ID}")

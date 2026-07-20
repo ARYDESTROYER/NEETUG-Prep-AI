@@ -2231,3 +2231,36 @@
   configured, the Sites metadata has no project id, and the loopback clinician-attested content mode
   cannot be exposed remotely. Create an intentional Git snapshot and choose a controlled private
   deployment/content-access design before collecting pilot data on separate devices.
+
+## 2026-07-20 — Learner web full-mock contract CI repair
+
+- Updated the learner API contract test to require the current optional `replaceAttemptId?: string`
+  parameter and its conditional `replace_attempt_id` request-body projection. Production source was
+  already correct and was not changed.
+- Verification under Node 24 passes: focused contract tests 4/4, complete web tests 29/29, ESLint,
+  TypeScript, and the Vinext production build. Browser QA was not applicable to this assertion-only
+  change; no deployment, provider call, or Codex security workflow ran.
+
+## 2026-07-20 — Deterministic Bandit CI remediation
+
+- Replaced four forecast-bound assertions and the O1 audit source assertion with explicit runtime
+  validation, so optimized Python cannot remove integrity checks. Reworked the preview audit cache
+  read fallback to retain the same fail-open cache/fail-closed catalog-audit behavior without a
+  silent `except/pass`; added a regression proving a cache outage still runs the exact catalog audit.
+- Verification passes: 26 tests across the focused forecast, exam-configuration, O1 audit, and
+  composite-preview suites; a five-test post-format smoke; Ruff lint/format on four touched files;
+  MyPy on three production files; `git diff --check`; and the exact CI Bandit command over all eight
+  backend packages. This was deterministic CI reproduction only; no Codex security scan ran.
+
+## 2026-07-20 — CI repair final regression
+
+- Independently re-ran the corrected tree before publishing it: the complete backend suite passed
+  723 tests with the two expected SQLite-only skips; the complete learner web suite passed 29 tests
+  after a production build under the declared Node 24 runtime; full Ruff lint/format, MyPy across
+  171 production files, frontend ESLint and TypeScript, frozen-lock, migration-drift, OpenAPI schema,
+  deployment-system, and whitespace checks all passed. The host Node 20 runtime remains below the
+  frontend's declared minimum and was not treated as a product failure.
+- GitHub run `29753714481` was inspected directly: Python 3.11, 3.12, and 3.13 were green; the only
+  completed failures were the now-repaired web contract assertion and six deterministic backend
+  quality findings. Its PostgreSQL job was still executing the pre-fix tree when this receipt was
+  recorded. No learner UI source, provider integration, deployment, or Codex security scan changed.
