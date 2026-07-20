@@ -13,11 +13,14 @@ from django.utils import timezone
 
 from accounts.models import Learner
 from assessments.exceptions import (
+    AssessmentContentUnavailable,
     AssessmentNotFound,
     IdempotencyConflict,
     InvalidAttemptState,
+    ResponseMutationLimitReached,
     SectionLocked,
 )
+from assessments.limits import response_event_limit
 from assessments.models import (
     Attempt,
     AttemptAnswer,
@@ -28,7 +31,16 @@ from assessments.models import (
     ResponseEvent,
     TestForm,
 )
-from question_bank.models import ItemConcept, ItemOption
+from assessments.opaque_tokens import resolve_question_token
+from question_bank.models import ItemConcept, ItemOption, ItemVersion
+from question_bank.services.content_access import assessment_item_versions
+
+
+@dataclass(frozen=True, slots=True)
+class SectionNavigationEntry:
+    form_item: FormItem
+    state: str
+    review_flag: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +53,7 @@ class CurrentDelivery:
     remaining_seconds: int
     answered_count: int
     section_item_count: int
+    navigation: tuple[SectionNavigationEntry, ...]
 
 
 def calculate_score(
@@ -75,6 +88,32 @@ def _ordered_section_states(attempt: Attempt) -> list[AttemptSection]:
         .select_related("section")
         .order_by("section__position")
     )
+
+
+def assert_form_content_available(attempt: Attempt) -> None:
+    """Lock and revalidate every frozen item before an in-flight attempt can progress."""
+
+    frozen_version_ids = list(
+        FormItem.objects.filter(test_form_id=attempt.test_form_id)
+        .order_by("item_version_id")
+        .values_list("item_version_id", flat=True)
+    )
+    locked_version_ids = list(
+        ItemVersion.objects.select_for_update()
+        .filter(pk__in=frozen_version_ids)
+        .order_by("pk")
+        .values_list("pk", flat=True)
+    )
+    if (
+        len(frozen_version_ids) != attempt.test_form.total_items
+        or locked_version_ids != frozen_version_ids
+    ):
+        raise AssessmentContentUnavailable()
+    eligible_ids = set(
+        assessment_item_versions().filter(pk__in=locked_version_ids).values_list("pk", flat=True)
+    )
+    if len(eligible_ids) != len(locked_version_ids):
+        raise AssessmentContentUnavailable()
 
 
 def _activate_section(state: AttemptSection, *, started_at: datetime) -> None:
@@ -141,6 +180,8 @@ def start_attempt(
     attempt = _locked_attempt(attempt_id=attempt_id, learner=learner)
     if attempt.status == Attempt.Status.COMPLETED:
         return attempt
+    if attempt.status in {Attempt.Status.NOT_STARTED, Attempt.Status.ACTIVE}:
+        assert_form_content_available(attempt)
     if attempt.status == Attempt.Status.ACTIVE:
         _sync_section_timers(attempt, now=now or timezone.now())
         return attempt
@@ -218,11 +259,19 @@ def get_current_item(
     *,
     attempt_id: UUID | str,
     learner: Learner,
+    question_token: str | None = None,
+    position: int | None = None,
     now: datetime | None = None,
 ) -> CurrentDelivery:
+    if question_token is not None and position is not None:
+        raise InvalidAttemptState("Choose a question token or position, not both.")
+    if position is not None and position < 1:
+        raise AssessmentNotFound("Question not found.")
+
     attempt = _locked_attempt(attempt_id=attempt_id, learner=learner)
     if attempt.status != Attempt.Status.ACTIVE:
         raise InvalidAttemptState("The assessment is not active.")
+    assert_form_content_available(attempt)
     current_time = now or timezone.now()
     states = _sync_section_timers(attempt, now=current_time)
     active = next((state for state in states if state.status == AttemptSection.Status.ACTIVE), None)
@@ -231,7 +280,7 @@ def get_current_item(
 
     form_items = list(
         FormItem.objects.filter(section=active.section)
-        .select_related("item_version", "section")
+        .select_related("item_version", "item_version__source", "section")
         .prefetch_related("item_version__options")
         .order_by("position")
     )
@@ -242,31 +291,44 @@ def get_current_item(
             form_item__section=active.section,
         ).select_related("selected_option")
     }
-    form_item = next(
-        (
-            item
-            for item in form_items
-            if item.pk not in answers or answers[item.pk].state == AttemptAnswer.State.UNANSWERED
-        ),
-        None,
-    )
-    if form_item is None:
+    if question_token is not None:
+        requested_item = resolve_question_token(attempt=attempt, token=question_token)
         form_item = next(
-            (item for item in form_items if answers[item.pk].review_flag),
-            form_items[0],
+            (item for item in form_items if item.pk == requested_item.pk),
+            None,
         )
+        if form_item is None:
+            raise SectionLocked("Only questions in the active section are available.")
+    elif position is not None:
+        form_item = next((item for item in form_items if item.position == position), None)
+        if form_item is None:
+            raise AssessmentNotFound("Question not found.")
+    else:
+        form_item = next(
+            (
+                item
+                for item in form_items
+                if item.pk not in answers
+                or answers[item.pk].state == AttemptAnswer.State.UNANSWERED
+            ),
+            None,
+        )
+        if form_item is None:
+            form_item = next(
+                (item for item in form_items if answers[item.pk].review_flag),
+                form_items[0],
+            )
     answer, _ = AttemptAnswer.objects.get_or_create(
         attempt=attempt,
         attempt_section=active,
         form_item=form_item,
         defaults={"first_seen_at": current_time},
     )
+    answers[form_item.pk] = answer
     answered_count = sum(
         answer.state in {AttemptAnswer.State.ANSWERED, AttemptAnswer.State.OMITTED}
         for answer in answers.values()
     )
-    if answer.form_item_id not in answers and answer.state != AttemptAnswer.State.UNANSWERED:
-        answered_count += 1
     deadline = _active_section_deadline(active)
     return CurrentDelivery(
         attempt=attempt,
@@ -277,6 +339,16 @@ def get_current_item(
         remaining_seconds=max(0, int((deadline - current_time).total_seconds())),
         answered_count=answered_count,
         section_item_count=len(form_items),
+        navigation=tuple(
+            SectionNavigationEntry(
+                form_item=item,
+                state=(
+                    answers[item.pk].state if item.pk in answers else AttemptAnswer.State.UNANSWERED
+                ),
+                review_flag=answers[item.pk].review_flag if item.pk in answers else False,
+            )
+            for item in form_items
+        ),
     )
 
 
@@ -349,6 +421,7 @@ def record_response(
         return existing
     if attempt.status != Attempt.Status.ACTIVE:
         raise InvalidAttemptState("The assessment is not active.")
+    assert_form_content_available(attempt)
 
     current_time = now or timezone.now()
     states = _sync_section_timers(attempt, now=current_time)
@@ -365,6 +438,13 @@ def record_response(
         raise AssessmentNotFound("The item is not part of this assessment.") from exc
     if form_item.section_id != active.section_id:
         raise SectionLocked("Responses are accepted only for the active section.")
+    if (
+        ResponseEvent.objects.filter(attempt=attempt, form_item=form_item).count()
+        >= response_event_limit()
+    ):
+        raise ResponseMutationLimitReached(
+            "The response-change limit for this question has been reached."
+        )
 
     selected_option = None
     response_state = AttemptAnswer.State.OMITTED
@@ -462,6 +542,7 @@ def complete_section(
     attempt = _locked_attempt(attempt_id=attempt_id, learner=learner)
     if attempt.status != Attempt.Status.ACTIVE:
         raise InvalidAttemptState("The assessment is not active.")
+    assert_form_content_available(attempt)
     current_time = now or timezone.now()
     states = _sync_section_timers(attempt, now=current_time)
     try:
@@ -746,6 +827,7 @@ def complete_attempt(
         return result
     if attempt.status != Attempt.Status.ACTIVE:
         raise InvalidAttemptState("The assessment is not active.")
+    assert_form_content_available(attempt)
 
     current_time = now or timezone.now()
     states = _sync_section_timers(attempt, now=current_time)

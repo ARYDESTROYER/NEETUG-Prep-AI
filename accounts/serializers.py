@@ -41,7 +41,7 @@ class LearnerPreferencesMixin(serializers.Serializer):
     timezone = serializers.CharField(max_length=64, default="Asia/Kolkata")
     daily_minutes = serializers.IntegerField(min_value=5, max_value=1440, default=60)
     target_score = serializers.IntegerField(
-        min_value=0, max_value=720, allow_null=True, required=False
+        min_value=1, max_value=720, allow_null=True, required=False
     )
     onboarding_metadata = serializers.JSONField(required=False, default=dict)
 

@@ -4,7 +4,14 @@ from typing import Any
 
 from django.db.models import Count
 
-from curriculum.models import Concept, ExamCycle, Subject
+from curriculum.models import (
+    Concept,
+    ExamBlueprint,
+    ExamCycle,
+    Subject,
+    WeightageEntry,
+    WeightageProfile,
+)
 from question_bank.models import ItemCalibrationSnapshot, ItemConcept, ItemVersion, LearningResource
 
 
@@ -28,7 +35,11 @@ def content_readiness_report(*, exam_cycle: ExamCycle | None = None) -> dict[str
             "reasons": ["No current published NEET-PG exam cycle is configured."],
             "subjects": [],
         }
-    blueprint = exam_cycle.blueprints.filter(is_current=True, is_published=True).first()
+    blueprint = ExamBlueprint._base_manager.filter(
+        exam_cycle=exam_cycle,
+        is_current=True,
+        is_published=True,
+    ).first()
     if blueprint is None:
         return {
             "configuration_available": False,
@@ -38,11 +49,17 @@ def content_readiness_report(*, exam_cycle: ExamCycle | None = None) -> dict[str
             "reasons": ["No current published blueprint is configured."],
             "subjects": [],
         }
-    profile = blueprint.weightage_profiles.filter(is_current=True, is_published=True).first()
+    profile = WeightageProfile._base_manager.filter(
+        blueprint=blueprint,
+        is_current=True,
+        is_published=True,
+    ).first()
     expected_by_subject = (
         {
             entry.subject_id: entry.expected_questions
-            for entry in profile.entries.select_related("subject").all()
+            for entry in WeightageEntry._base_manager.filter(profile=profile).select_related(
+                "subject"
+            )
         }
         if profile is not None
         else {}

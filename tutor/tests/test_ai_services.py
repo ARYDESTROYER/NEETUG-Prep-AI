@@ -1,3 +1,4 @@
+import json
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -11,8 +12,10 @@ from rest_framework.test import APIClient
 import tutor.services as tutor_services
 from accounts.models import Learner
 from accounts.services import delete_learner_data
+from assessments.exceptions import AssessmentReviewUnavailable
 from assessments.models import ItemReport, OutboxEvent, QuestionMessage
 from assessments.models import TestForm as AssessmentForm
+from assessments.opaque_tokens import question_token
 from assessments.services import (
     assemble_test_form,
     complete_attempt,
@@ -24,12 +27,19 @@ from assessments.services import (
 from assessments.tests.helpers import create_environment
 from learning.models import ActivityType, LearningEvidence, PlanActivity, StudyPlan
 from question_bank.models import (
+    ContentReviewDecision,
     EditorialQueueEntry,
     ItemVersion,
     LearningResource,
     ReviewStatus,
 )
+from question_bank.services.review import review_content_source
 from question_bank.tasks import process_editorial_outbox
+from tutor.exceptions import (
+    TutorActivityNotDue,
+    TutorContentNotReady,
+    TutorContentUnavailable,
+)
 from tutor.models import TutorRun, TutorRunStatus
 from tutor.schemas import CitationSchema, LessonSchema, TutorAnswerSchema
 from tutor.services import adapt_lesson, answer_question
@@ -206,6 +216,208 @@ def test_structured_question_tutor_canonicalizes_citation_and_flags_key_dispute(
     assert "rahul@example.com" not in provider_input
     assert "[REDACTED_NAME]" in provider_input
     assert "[REDACTED_EMAIL]" in provider_input
+    provider_payload = json.loads(provider_input)
+    assert call["instructions"] == tutor_services.QUESTION_INSTRUCTIONS
+    assert "reviewed_rationale" in provider_payload
+    assert all("is_reviewed_key" in option for option in provider_payload["options"])
+    assert provider_payload["question_token"] == question_token(
+        attempt_id=thread.attempt_id,
+        form_item_id=thread.form_item_id,
+    )
+    assert "item_version_id" not in provider_payload
+    assert str(thread.form_item.item_version_id) not in provider_input
+    assert all("id" not in option for option in provider_payload["options"])
+    assert all(
+        str(option.pk) not in provider_input
+        for option in thread.form_item.item_version.options.all()
+    )
+
+
+def test_draft_preview_tutor_uses_provisional_prompt_and_safe_evidence(settings, monkeypatch):
+    settings.AI_TUTOR_ENABLED = True
+    settings.OPENAI_API_KEY = "test-only-key"
+    _environment, learner, thread = completed_thread()
+    item_version = thread.form_item.item_version
+    item_version.evidence_citations = [
+        {
+            "title": "Controlled clinical guideline",
+            "publisher": "Evidence publisher",
+            "url": "https://evidence.example/guideline",
+            "locator": "Recommendation 7",
+            "evidence_date": "2025-02-01",
+            "verified_on": "2026-07-14",
+            "internal_reviewer_note": "must not leave the server boundary",
+        }
+    ]
+    monkeypatch.setattr(
+        tutor_services,
+        "frozen_content_access",
+        lambda _form: {
+            "mode": "LOCAL_DRAFT_PREVIEW",
+            "unreviewed_content": True,
+            "human_review_status": "PENDING",
+            "notice": "Local draft preview; answers are provisional.",
+        },
+    )
+    parsed = TutorAnswerSchema(
+        answer="The supplied rationale supports option A.",
+        misconception_or_gap="Differentiate the alternatives.",
+        prerequisite="Review the tested concept.",
+        next_check="Answer a fresh draft item.",
+        citations=[
+            CitationSchema(
+                source_id="draft-evidence-1",
+                title="Model-invented title",
+                url="https://unapproved.example",
+                support="Model-invented support",
+            )
+        ],
+        answer_key_dispute=True,
+    )
+    client = FakeClient(parsed=parsed)
+
+    result = answer_question(
+        learner=learner,
+        thread=thread,
+        learner_question="Why is this the answer?",
+        client=client,
+    )
+
+    assert result.status == TutorRunStatus.REVIEW_REQUIRED
+    assert result.payload["answer"].startswith(
+        "Provisional draft explanation (not human-reviewed):"
+    )
+    assert result.citations == [
+        {
+            "source_id": "draft-evidence-1",
+            "title": "Controlled clinical guideline",
+            "url": "https://evidence.example/guideline",
+            "support": (
+                "Publisher: Evidence publisher; Locator: Recommendation 7; "
+                "Evidence date: 2025-02-01; Link verified: 2026-07-14"
+            ),
+        }
+    ]
+    run = TutorRun.objects.get(pk=result.run_id)
+    assert run.prompt_version == tutor_services.DRAFT_PREVIEW_PROMPT_VERSION
+    assert run.source_ids == ["draft-evidence-1"]
+    report = ItemReport.objects.get(
+        learner=learner,
+        form_item=thread.form_item,
+        category=ItemReport.Category.INCORRECT_KEY,
+    )
+    assert "provisional draft answer key" in report.details
+    assert "reviewed answer key" not in report.details
+
+    call = client.responses.calls[0]
+    assert call["instructions"] == tutor_services.DRAFT_PREVIEW_QUESTION_INSTRUCTIONS
+    assert "not completed clinician or item-writing review" in call["instructions"]
+    provider_payload = json.loads(call["input"])
+    assert provider_payload["content_access"] == {
+        "mode": "LOCAL_DRAFT_PREVIEW",
+        "unreviewed_content": True,
+        "human_review_status": "PENDING",
+        "notice": "Local draft preview; answers are provisional.",
+    }
+    assert "rationale" in provider_payload
+    assert "reviewed_rationale" not in provider_payload
+    assert all("is_answer_key" in option for option in provider_payload["options"])
+    assert all("is_reviewed_key" not in option for option in provider_payload["options"])
+    assert provider_payload["sources"] == result.citations
+    assert "internal_reviewer_note" not in call["input"]
+
+
+def test_draft_preview_fallback_never_claims_human_review():
+    payload = tutor_services.deterministic_question_fallback(
+        {
+            "options": [
+                {
+                    "label": "C",
+                    "text": "Controlled draft option",
+                    "is_answer_key": True,
+                    "rationale": "Controlled draft option rationale.",
+                }
+            ],
+            "rationale": "Controlled draft explanation.",
+            "content_access": {"unreviewed_content": True},
+            "sources": [
+                {
+                    "source_id": "draft-evidence-1",
+                    "title": "Controlled evidence",
+                    "url": "https://evidence.example",
+                    "support": "Locator: section 1",
+                }
+            ],
+            "learner_question": "Explain the answer.",
+        }
+    )
+
+    assert payload["answer"] == (
+        "Provisional draft answer (not human-reviewed): C: Controlled draft option. "
+        "Controlled draft explanation."
+    )
+    assert "fresh draft item" in payload["next_check"]
+    assert "reviewed key" not in payload["answer"].casefold()
+    assert payload["citations"][0]["source_id"] == "draft-evidence-1"
+
+
+@pytest.mark.parametrize(
+    ("message", "opening"),
+    (
+        ("Thanks!", "You're welcome."),
+        ("That makes sense.", "Glad that clicked."),
+        ("Okay", "Got it."),
+    ),
+)
+def test_question_tutor_answers_acknowledgements_locally_without_provider_call(
+    settings, message, opening
+):
+    settings.AI_TUTOR_ENABLED = True
+    settings.OPENAI_API_KEY = "test-only-key"
+    _environment, learner, thread = completed_thread()
+    unused_client = FakeClient(error=AssertionError("acknowledgements must stay local"))
+
+    result = answer_question(
+        learner=learner,
+        thread=thread,
+        learner_question=message,
+        client=unused_client,
+    )
+
+    assert result.status == TutorRunStatus.COMPLETED
+    assert result.payload["answer"].startswith(opening)
+    assert result.payload["conversation_intent"] == "ACKNOWLEDGEMENT"
+    assert result.citations == []
+    assert unused_client.responses.calls == []
+    run = TutorRun.objects.get(pk=result.run_id)
+    assert run.model == "deterministic-conversation"
+    assert run.input_tokens is None
+    assert run.output_tokens is None
+    assert thread.messages.filter(role=QuestionMessage.Role.ASSISTANT).count() == 1
+
+
+def test_acknowledgement_preface_with_a_real_question_still_uses_grounded_tutor(settings):
+    settings.AI_TUTOR_ENABLED = True
+    settings.OPENAI_API_KEY = "test-only-key"
+    _environment, learner, thread = completed_thread()
+    parsed = TutorAnswerSchema(
+        answer="Option B misses the defining feature.",
+        misconception_or_gap="Differentiate the distractor from the keyed finding.",
+        next_check="Compare the options on a fresh item.",
+        citations=[],
+    )
+    client = FakeClient(parsed=parsed)
+
+    result = answer_question(
+        learner=learner,
+        thread=thread,
+        learner_question="Thanks, but why is option B wrong?",
+        client=client,
+    )
+
+    assert result.status == TutorRunStatus.COMPLETED
+    assert result.payload["answer"] == "Option B misses the defining feature."
+    assert len(client.responses.calls) == 1
 
 
 def test_question_tutor_redirects_personal_care_and_falls_back_on_provider_error(settings):
@@ -234,6 +446,50 @@ def test_question_tutor_redirects_personal_care_and_falls_back_on_provider_error
     assert fallback.status == TutorRunStatus.FALLBACK
     assert fallback.payload["answer"]
     assert TutorRun.objects.get(id=fallback.run_id).error_code == "RuntimeError"
+
+
+def test_question_tutor_redacts_identifiers_and_fails_closed_on_ambiguous_names(settings):
+    settings.AI_TUTOR_ENABLED = True
+    settings.OPENAI_API_KEY = "test-only-key"
+    _environment, learner, thread = completed_thread()
+    parsed = TutorAnswerSchema(
+        answer="Controlled reviewed answer.",
+        misconception_or_gap="Controlled gap.",
+        next_check="Use a fresh reviewed item.",
+        citations=[],
+    )
+    client = FakeClient(parsed=parsed)
+    raw_question = (
+        "My name is Rahul Sharma and I live at 12 MG Road. "
+        "Student ID NEET-24-A19 and UHID HSP-7788. Explain the reviewed rationale."
+    )
+
+    result = answer_question(
+        learner=learner,
+        thread=thread,
+        learner_question=raw_question,
+        client=client,
+    )
+
+    assert result.status == TutorRunStatus.COMPLETED
+    provider_input = client.responses.calls[0]["input"]
+    for raw_value in ("Rahul Sharma", "12 MG Road", "NEET-24-A19", "HSP-7788"):
+        assert raw_value not in provider_input
+    assert "[REDACTED_NAME]" in provider_input
+    assert "[REDACTED_ADDRESS]" in provider_input
+    assert "[REDACTED_ID]" in provider_input
+
+    unused_client = FakeClient(error=AssertionError("provider must not be called"))
+    fallback = answer_question(
+        learner=learner,
+        thread=thread,
+        learner_question="Rahul Sharma here. Explain the reviewed rationale.",
+        client=unused_client,
+    )
+
+    assert fallback.status == TutorRunStatus.FALLBACK
+    assert unused_client.responses.calls == []
+    assert TutorRun.objects.get(pk=fallback.run_id).error_code == "privacy_boundary"
 
 
 def test_post_provider_processing_failure_remains_retryable(settings, monkeypatch):
@@ -271,6 +527,53 @@ def test_post_provider_processing_failure_remains_retryable(settings, monkeypatc
     assert run.status == TutorRunStatus.PENDING
     assert run.output == {}
     assert len(client.responses.calls) == 1
+
+
+def test_question_provider_output_is_discarded_when_source_is_withdrawn_in_flight(
+    settings, monkeypatch
+):
+    settings.AI_TUTOR_ENABLED = True
+    settings.OPENAI_API_KEY = "test-only-key"
+    _environment, learner, thread = completed_thread()
+    parsed = TutorAnswerSchema(
+        answer="This generated answer must never be persisted.",
+        misconception_or_gap="Controlled gap.",
+        next_check="Controlled check.",
+        citations=[],
+    )
+    provider_calls = []
+
+    def revoke_during_provider(**kwargs):
+        provider_calls.append(kwargs)
+        review_content_source(
+            source_id=thread.form_item.item_version.source_id,
+            gate=ContentReviewDecision.Gate.SOURCE_RIGHTS,
+            decision=ReviewStatus.REJECTED,
+            reviewer="Revocation reviewer",
+            notes="Rights were withdrawn while the provider request was in flight.",
+            idempotency_key="question-provider-in-flight-rights-rejection",
+        )
+        return SimpleNamespace(parsed=parsed, input_tokens=11, output_tokens=22)
+
+    monkeypatch.setattr(
+        tutor_services,
+        "request_structured_tutor_output",
+        revoke_during_provider,
+    )
+
+    with pytest.raises(AssessmentReviewUnavailable):
+        answer_question(
+            learner=learner,
+            thread=thread,
+            learner_question="Explain the reviewed rationale.",
+        )
+
+    assert len(provider_calls) == 1
+    run = TutorRun.objects.get(question_thread=thread)
+    assert run.status == TutorRunStatus.PENDING
+    assert run.output == {}
+    assert run.citations == []
+    assert not thread.messages.filter(role=QuestionMessage.Role.ASSISTANT).exists()
 
 
 def test_rejected_key_dispute_does_not_mutate_item_and_survives_learner_erasure():
@@ -408,9 +711,19 @@ def test_structured_lesson_uses_approved_links_is_cached_and_has_safe_fallbacks(
         expected_minutes=10,
         rationale="Content gap must remain blocked.",
     )
-    no_resource = adapt_lesson(learner=learner, activity=no_resource_activity)
-    assert no_resource.status == TutorRunStatus.FALLBACK
-    assert "not been attached" in no_resource.payload["must_know"][0]
+    with pytest.raises(TutorContentNotReady):
+        adapt_lesson(learner=learner, activity=no_resource_activity)
+    assert not TutorRun.objects.filter(plan_activity=no_resource_activity).exists()
+
+    api_client = APIClient()
+    api_client.force_authenticate(user=learner)
+    no_resource_response = api_client.post(
+        reverse("adapt-lesson", args=[no_resource_activity.pk]),
+        {},
+        format="json",
+    )
+    assert no_resource_response.status_code == status.HTTP_409_CONFLICT
+    assert no_resource_response.data["error"]["code"] == "tutor_content_not_ready"
 
     failing_activity = PlanActivity.objects.create(
         plan=plan,
@@ -441,6 +754,196 @@ def test_structured_lesson_uses_approved_links_is_cached_and_has_safe_fallbacks(
     assert cached_failure.run_id == failure.run_id
     assert cached_failure.status == TutorRunStatus.FALLBACK
     assert retry_client.responses.calls == []
+
+
+def test_future_lesson_cannot_be_adapted_before_its_learning_day():
+    learner, _plan, activity, _resource = lesson_setup()
+    activity.scheduled_for = timezone.now() + timezone.timedelta(days=1)
+    activity.save(update_fields=["scheduled_for", "updated_at"])
+
+    with pytest.raises(TutorActivityNotDue):
+        adapt_lesson(learner=learner, activity=activity)
+
+    api_client = APIClient()
+    api_client.force_authenticate(user=learner)
+    response = api_client.post(reverse("adapt-lesson", args=[activity.pk]), {}, format="json")
+
+    assert response.status_code == status.HTTP_409_CONFLICT
+    assert response.data["error"]["code"] == "tutor_activity_not_due"
+    assert not TutorRun.objects.filter(plan_activity=activity).exists()
+
+
+@pytest.mark.parametrize(
+    "gate",
+    (
+        ContentReviewDecision.Gate.SOURCE_RIGHTS,
+        ContentReviewDecision.Gate.SOURCE_EDITORIAL,
+    ),
+)
+def test_cached_lesson_is_scrubbed_and_blocked_after_source_rejection(settings, gate):
+    settings.AI_TUTOR_ENABLED = True
+    settings.OPENAI_API_KEY = "test-only-key"
+    learner, _plan, activity, resource = lesson_setup()
+    parsed = LessonSchema(
+        title="Adapted lesson that must be withdrawn",
+        evidence_note="Withdrawn evidence note",
+        must_know=["Withdrawn approved point"],
+        worked_reasoning="Withdrawn reasoning pattern",
+        common_trap="Withdrawn trap",
+        retrieval_prompt="Withdrawn retrieval prompt",
+        deeper_links=[
+            CitationSchema(
+                source_id=str(resource.source_id),
+                title="Provider-selected source",
+                url="https://provider.example/lesson",
+                support="Provider-selected support",
+            )
+        ],
+    )
+    first = adapt_lesson(
+        learner=learner,
+        activity=activity,
+        client=FakeClient(parsed=parsed),
+    )
+    run = TutorRun.objects.get(pk=first.run_id)
+    assert run.status == TutorRunStatus.COMPLETED
+    assert run.output["title"] == "Adapted lesson that must be withdrawn"
+    assert run.citations
+    assert run.source_ids == [str(resource.source_id)]
+
+    review_content_source(
+        source_id=resource.source_id,
+        gate=gate,
+        decision=ReviewStatus.REJECTED,
+        reviewer="Withdrawal reviewer",
+        notes="The source is no longer eligible for learner disclosure.",
+        idempotency_key=f"lesson-{gate.lower()}-rejection",
+    )
+
+    replay_client = FakeClient(error=AssertionError("withdrawn content must not reach provider"))
+    with pytest.raises(TutorContentUnavailable):
+        adapt_lesson(
+            learner=learner,
+            activity=activity,
+            client=replay_client,
+        )
+    assert replay_client.responses.calls == []
+
+    run.refresh_from_db()
+    assert run.status == TutorRunStatus.FAILED
+    assert run.output == {}
+    assert run.citations == []
+    assert run.source_ids == []
+    assert run.error_code == "content_unavailable"
+    assert run.input_tokens is None
+    assert run.output_tokens is None
+
+    api_client = APIClient()
+    api_client.force_authenticate(user=learner)
+    response = api_client.post(reverse("adapt-lesson", args=[activity.pk]), {}, format="json")
+    assert response.status_code == status.HTTP_409_CONFLICT
+    assert response.data["error"]["status"] == status.HTTP_409_CONFLICT
+    assert response.data["error"]["code"] == "tutor_content_unavailable"
+    assert (
+        str(response.data["error"]["detail"]["detail"]) == "Tutor content is no longer available."
+    )
+    assert "Adapted lesson that must be withdrawn" not in str(response.data)
+
+
+def test_lesson_provider_output_is_discarded_when_source_is_withdrawn_in_flight(
+    settings, monkeypatch
+):
+    settings.AI_TUTOR_ENABLED = True
+    settings.OPENAI_API_KEY = "test-only-key"
+    learner, _plan, activity, resource = lesson_setup()
+    parsed = LessonSchema(
+        title="Provider output that must never be disclosed",
+        evidence_note="Provider output that must never be persisted",
+        must_know=["Provider-only generated point"],
+        worked_reasoning="Provider-only generated reasoning",
+        common_trap="Provider-only generated trap",
+        retrieval_prompt="Provider-only generated prompt",
+        deeper_links=[],
+    )
+    provider_calls = []
+
+    def reject_during_provider(**kwargs):
+        provider_calls.append(kwargs)
+        review_content_source(
+            source_id=resource.source_id,
+            gate=ContentReviewDecision.Gate.SOURCE_RIGHTS,
+            decision=ReviewStatus.REJECTED,
+            reviewer="In-flight withdrawal reviewer",
+            notes="Rights were withdrawn while lesson generation was in flight.",
+            idempotency_key="lesson-provider-in-flight-rights-rejection",
+        )
+        return SimpleNamespace(parsed=parsed, input_tokens=11, output_tokens=22)
+
+    monkeypatch.setattr(
+        tutor_services,
+        "request_structured_tutor_output",
+        reject_during_provider,
+    )
+
+    with pytest.raises(TutorContentUnavailable):
+        adapt_lesson(learner=learner, activity=activity)
+
+    assert len(provider_calls) == 1
+    run = TutorRun.objects.get(plan_activity=activity)
+    assert run.status == TutorRunStatus.FAILED
+    assert run.output == {}
+    assert run.citations == []
+    assert run.source_ids == []
+    assert run.error_code == "content_unavailable"
+    assert run.input_tokens is None
+    assert run.output_tokens is None
+
+    with pytest.raises(TutorContentUnavailable):
+        adapt_lesson(learner=learner, activity=activity)
+    assert len(provider_calls) == 1
+
+
+def test_retired_learning_resource_still_allows_cached_lesson_replay(settings):
+    settings.AI_TUTOR_ENABLED = True
+    settings.OPENAI_API_KEY = "test-only-key"
+    learner, _plan, activity, resource = lesson_setup()
+    parsed = LessonSchema(
+        title="Historically available adapted lesson",
+        evidence_note="Historically available evidence",
+        must_know=["Historically available approved point"],
+        worked_reasoning="Historically available reasoning",
+        common_trap="Historically available trap",
+        retrieval_prompt="Historically available prompt",
+        deeper_links=[],
+    )
+    first = adapt_lesson(
+        learner=learner,
+        activity=activity,
+        client=FakeClient(parsed=parsed),
+    )
+
+    LearningResource.objects.filter(pk=resource.pk).update(
+        is_current=False,
+        is_active=False,
+    )
+    assert not LearningResource.objects.operational().filter(pk=resource.pk).exists()
+    assert LearningResource.objects.historical_disclosure_eligible().filter(pk=resource.pk).exists()
+
+    replay_client = FakeClient(error=AssertionError("cached replay must not call provider"))
+    replay = adapt_lesson(
+        learner=learner,
+        activity=activity,
+        client=replay_client,
+    )
+
+    assert replay.run_id == first.run_id
+    assert replay.status == TutorRunStatus.COMPLETED
+    assert replay.payload == first.payload
+    assert replay.citations == first.citations
+    assert replay_client.responses.calls == []
+    run = TutorRun.objects.get(pk=first.run_id)
+    assert run.status == TutorRunStatus.COMPLETED
+    assert run.output == first.payload
 
 
 def test_lesson_and_feedback_api_are_learner_scoped(settings):

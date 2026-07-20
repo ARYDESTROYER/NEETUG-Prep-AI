@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+from collections.abc import Collection, Iterable
 from typing import TYPE_CHECKING, Any
 
 from django.core.exceptions import ValidationError
 from django.core.validators import MaxValueValidator, MinValueValidator
-from django.db import models
+from django.db import models, transaction
 from django.db.models import F, Q
 from django.utils import timezone
 
@@ -12,6 +13,162 @@ if TYPE_CHECKING:
     from django.db.models import Model as UUIDTimeStampedModel
 else:
     from common.models import UUIDTimeStampedModel
+
+
+FORM_IMMUTABLE_ERROR = "A published or used assessment form is immutable."
+
+
+class TestFormQuerySet(models.QuerySet):
+    @staticmethod
+    def _assert_mutable(form_model: Any, form_ids: set[Any]) -> None:
+        if not form_ids:
+            return
+        locked_ids = set(
+            form_model._base_manager.select_for_update()
+            .filter(pk__in=form_ids)
+            .order_by("pk")
+            .values_list("pk", flat=True)
+        )
+        if (
+            locked_ids != form_ids
+            or form_model._base_manager.filter(
+                Q(pk__in=form_ids) & (~Q(status="DRAFT") | Q(attempts__isnull=False))
+            ).exists()
+        ):
+            raise ValidationError(FORM_IMMUTABLE_ERROR)
+
+    def update(self, **kwargs: Any) -> int:
+        if {"status", "published_at"}.intersection(kwargs):
+            raise ValidationError(
+                "Assessment publication transitions must use the governed form service."
+            )
+        with transaction.atomic():
+            form_ids = set(self.values_list("pk", flat=True))
+            self._assert_mutable(self.model, form_ids)
+            return super().update(**kwargs)
+
+    def bulk_update(
+        self,
+        objs: Any,
+        fields: Any,
+        batch_size: int | None = None,
+    ) -> int:
+        objects = list(objs)
+        if {"status", "published_at"}.intersection(fields):
+            raise ValidationError(
+                "Assessment publication transitions must use the governed form service."
+            )
+        with transaction.atomic():
+            form_ids = {obj.pk for obj in objects if obj.pk}
+            self._assert_mutable(self.model, form_ids)
+            return super().bulk_update(objects, fields, batch_size=batch_size)
+
+    def bulk_create(
+        self,
+        objs: Iterable[Any],
+        batch_size: int | None = None,
+        ignore_conflicts: bool = False,
+        update_conflicts: bool = False,
+        update_fields: Collection[str] | None = None,
+        unique_fields: Collection[str] | None = None,
+    ) -> list[Any]:
+        objects = list(objs)
+        if update_conflicts:
+            raise ValidationError(
+                "Assessment-form upserts are forbidden; create a new draft explicitly."
+            )
+        if any(obj.status != "DRAFT" or obj.published_at is not None for obj in objects):
+            raise ValidationError(
+                "Bulk form creation may create drafts only; publish each assembled form explicitly."
+            )
+        return super().bulk_create(
+            objects,
+            batch_size=batch_size,
+            ignore_conflicts=ignore_conflicts,
+            update_conflicts=update_conflicts,
+            update_fields=update_fields,
+            unique_fields=unique_fields,
+        )
+
+    def delete(self) -> tuple[int, dict[str, int]]:
+        with transaction.atomic():
+            form_ids = set(self.values_list("pk", flat=True))
+            self._assert_mutable(self.model, form_ids)
+            return super().delete()
+
+
+class FrozenFormChildQuerySet(models.QuerySet):
+    @staticmethod
+    def _assert_forms_mutable(child_model: Any, form_ids: set[Any]) -> None:
+        if not form_ids:
+            return
+        form_model = child_model._meta.get_field("test_form").remote_field.model
+        TestFormQuerySet._assert_mutable(form_model, form_ids)
+
+    def update(self, **kwargs: Any) -> int:
+        if {"test_form", "test_form_id"}.intersection(kwargs):
+            raise ValidationError("Frozen form membership cannot be reassigned in bulk.")
+        with transaction.atomic():
+            form_ids = set(self.values_list("test_form_id", flat=True))
+            self._assert_forms_mutable(self.model, form_ids)
+            return super().update(**kwargs)
+
+    def bulk_update(
+        self,
+        objs: Any,
+        fields: Any,
+        batch_size: int | None = None,
+    ) -> int:
+        objects = list(objs)
+        if {"test_form", "test_form_id"}.intersection(fields):
+            raise ValidationError("Frozen form membership cannot be reassigned in bulk.")
+        object_ids = {obj.pk for obj in objects if obj.pk}
+        form_ids = {obj.test_form_id for obj in objects if obj.test_form_id}
+        with transaction.atomic():
+            if object_ids:
+                form_ids.update(
+                    self.model._base_manager.filter(pk__in=object_ids).values_list(
+                        "test_form_id", flat=True
+                    )
+                )
+            self._assert_forms_mutable(self.model, form_ids)
+            return super().bulk_update(objects, fields, batch_size=batch_size)
+
+    def bulk_create(
+        self,
+        objs: Iterable[Any],
+        batch_size: int | None = None,
+        ignore_conflicts: bool = False,
+        update_conflicts: bool = False,
+        update_fields: Collection[str] | None = None,
+        unique_fields: Collection[str] | None = None,
+    ) -> list[Any]:
+        objects = list(objs)
+        if update_conflicts:
+            raise ValidationError(
+                "Frozen form-membership upserts are forbidden; assemble a new form explicitly."
+            )
+        form_ids = {obj.test_form_id for obj in objects if obj.test_form_id}
+        with transaction.atomic():
+            self._assert_forms_mutable(self.model, form_ids)
+            return super().bulk_create(
+                objects,
+                batch_size=batch_size,
+                ignore_conflicts=ignore_conflicts,
+                update_conflicts=update_conflicts,
+                update_fields=update_fields,
+                unique_fields=unique_fields,
+            )
+
+    def delete(self) -> tuple[int, dict[str, int]]:
+        with transaction.atomic():
+            form_ids = set(self.values_list("test_form_id", flat=True))
+            self._assert_forms_mutable(self.model, form_ids)
+            return super().delete()
+
+
+TestFormManager: Any = models.Manager.from_queryset(TestFormQuerySet)
+FrozenFormChildManager: Any = models.Manager.from_queryset(FrozenFormChildQuerySet)
 
 
 class TestForm(UUIDTimeStampedModel):
@@ -78,7 +235,11 @@ class TestForm(UUIDTimeStampedModel):
     feature_snapshot = models.JSONField(default=dict, blank=True)
     published_at = models.DateTimeField(null=True, blank=True)
 
+    objects: Any = TestFormManager()
+
     class Meta:
+        base_manager_name = "objects"
+        default_manager_name = "objects"
         ordering = ("-created_at",)
         indexes = [
             models.Index(fields=("exam_cycle", "mode", "status"), name="assess_form_lookup_idx"),
@@ -103,27 +264,41 @@ class TestForm(UUIDTimeStampedModel):
         return f"{self.title} ({self.get_mode_display()})"
 
     def save(self, *args: Any, **kwargs: Any) -> None:
-        if self.pk:
-            original = type(self).objects.filter(pk=self.pk).first()
-            if original and original.status in {self.Status.PUBLISHED, self.Status.RETIRED}:
+        with transaction.atomic():
+            original = None
+            if self.pk:
+                original = type(self)._base_manager.select_for_update().filter(pk=self.pk).first()
+            if original is not None:
                 changed = [
                     field
                     for field in self.IMMUTABLE_FIELDS
                     if getattr(original, field) != getattr(self, field)
                 ]
-                status_change_allowed = (
-                    original.status == self.Status.PUBLISHED and self.status == self.Status.RETIRED
-                )
-                if changed or (self.status != original.status and not status_change_allowed):
-                    raise ValidationError(
-                        "A published assessment form is immutable; assemble a new form instead."
+                if original.status in {self.Status.PUBLISHED, self.Status.RETIRED}:
+                    status_change_allowed = (
+                        original.status == self.Status.PUBLISHED
+                        and self.status == self.Status.RETIRED
                     )
-        super().save(*args, **kwargs)
+                    if changed or (self.status != original.status and not status_change_allowed):
+                        raise ValidationError(
+                            "A published assessment form is immutable; assemble a new form instead."
+                        )
+                elif original.attempts.exists() and (changed or self.status != original.status):
+                    raise ValidationError(FORM_IMMUTABLE_ERROR)
+            super().save(*args, **kwargs)
 
     def delete(self, *args: Any, **kwargs: Any) -> tuple[int, dict[str, int]]:
-        if self.status != self.Status.DRAFT:
-            raise ValidationError("Published assessment forms cannot be deleted.")
-        return super().delete(*args, **kwargs)
+        with transaction.atomic():
+            original = (
+                type(self)._base_manager.select_for_update().filter(pk=self.pk).first()
+                if self.pk
+                else None
+            )
+            if original is not None and (
+                original.status != self.Status.DRAFT or original.attempts.exists()
+            ):
+                raise ValidationError(FORM_IMMUTABLE_ERROR)
+            return super().delete(*args, **kwargs)
 
 
 class FormSection(UUIDTimeStampedModel):
@@ -142,7 +317,11 @@ class FormSection(UUIDTimeStampedModel):
     item_count = models.PositiveSmallIntegerField()
     is_time_locked = models.BooleanField(default=False)
 
+    objects: Any = FrozenFormChildManager()
+
     class Meta:
+        base_manager_name = "objects"
+        default_manager_name = "objects"
         ordering = ("position",)
         constraints = [
             models.UniqueConstraint(
@@ -171,14 +350,27 @@ class FormSection(UUIDTimeStampedModel):
         return f"{self.test_form}: {self.code}"
 
     def save(self, *args: Any, **kwargs: Any) -> None:
-        if self.test_form_id and self.test_form.status != TestForm.Status.DRAFT:
-            raise ValidationError("Sections on a published form are immutable.")
-        super().save(*args, **kwargs)
+        with transaction.atomic():
+            form_ids = {self.test_form_id} if self.test_form_id else set()
+            if self.pk:
+                original_form_id = (
+                    type(self)
+                    ._base_manager.filter(pk=self.pk)
+                    .values_list("test_form_id", flat=True)
+                    .first()
+                )
+                if original_form_id:
+                    form_ids.add(original_form_id)
+            TestFormQuerySet._assert_mutable(TestForm, form_ids)
+            super().save(*args, **kwargs)
 
     def delete(self, *args: Any, **kwargs: Any) -> tuple[int, dict[str, int]]:
-        if self.test_form.status != TestForm.Status.DRAFT:
-            raise ValidationError("Sections on a published form are immutable.")
-        return super().delete(*args, **kwargs)
+        with transaction.atomic():
+            form_ids = set(
+                type(self)._base_manager.filter(pk=self.pk).values_list("test_form_id", flat=True)
+            )
+            TestFormQuerySet._assert_mutable(TestForm, form_ids)
+            return super().delete(*args, **kwargs)
 
 
 class FormItem(UUIDTimeStampedModel):
@@ -196,7 +388,11 @@ class FormItem(UUIDTimeStampedModel):
     )
     selection_metadata = models.JSONField(default=dict, blank=True)
 
+    objects: Any = FrozenFormChildManager()
+
     class Meta:
+        base_manager_name = "objects"
+        default_manager_name = "objects"
         ordering = ("global_position",)
         constraints = [
             models.UniqueConstraint(
@@ -235,15 +431,28 @@ class FormItem(UUIDTimeStampedModel):
             raise ValidationError({"frozen_option_order": "Option IDs must be unique."})
 
     def save(self, *args: Any, **kwargs: Any) -> None:
-        if self.test_form_id and self.test_form.status != TestForm.Status.DRAFT:
-            raise ValidationError("Items on a published form are immutable.")
-        self.full_clean()
-        super().save(*args, **kwargs)
+        with transaction.atomic():
+            form_ids = {self.test_form_id} if self.test_form_id else set()
+            if self.pk:
+                original_form_id = (
+                    type(self)
+                    ._base_manager.filter(pk=self.pk)
+                    .values_list("test_form_id", flat=True)
+                    .first()
+                )
+                if original_form_id:
+                    form_ids.add(original_form_id)
+            TestFormQuerySet._assert_mutable(TestForm, form_ids)
+            self.full_clean()
+            super().save(*args, **kwargs)
 
     def delete(self, *args: Any, **kwargs: Any) -> tuple[int, dict[str, int]]:
-        if self.test_form.status != TestForm.Status.DRAFT:
-            raise ValidationError("Items on a published form are immutable.")
-        return super().delete(*args, **kwargs)
+        with transaction.atomic():
+            form_ids = set(
+                type(self)._base_manager.filter(pk=self.pk).values_list("test_form_id", flat=True)
+            )
+            TestFormQuerySet._assert_mutable(TestForm, form_ids)
+            return super().delete(*args, **kwargs)
 
 
 class Attempt(UUIDTimeStampedModel):
@@ -680,6 +889,7 @@ class OutboxEvent(UUIDTimeStampedModel):
     payload = models.JSONField(default=dict)
     available_at = models.DateTimeField(default=timezone.now, db_index=True)
     processed_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    dead_lettered_at = models.DateTimeField(null=True, blank=True, db_index=True)
     processing_attempts = models.PositiveIntegerField(default=0)
     last_error = models.TextField(blank=True)
 

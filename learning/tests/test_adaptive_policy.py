@@ -15,6 +15,7 @@ from learning.services import (
 
 def state_for_stagnation(**overrides):
     values = {
+        "learner": SimpleNamespace(timezone="Asia/Kolkata"),
         "priority_started_at": timezone.now() - timedelta(days=11),
         "unassisted_evidence_count": 14,
         "distinct_attempt_count": 4,

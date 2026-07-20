@@ -66,7 +66,7 @@ export function AuthForm({ mode }: { mode: "login" | "register" }) {
           {mode === "register" && (
             <div className="form-pair">
               <label>Minutes / day<input min={5} max={1440} type="number" value={dailyMinutes} onChange={(event) => setDailyMinutes(Number(event.target.value))} /></label>
-              <label>Target marks<input min={0} max={720} type="number" value={targetScore} onChange={(event) => setTargetScore(Number(event.target.value))} /></label>
+              <label>Target marks<input min={1} max={720} type="number" value={targetScore} onChange={(event) => setTargetScore(Number(event.target.value))} /></label>
             </div>
           )}
           {error && <p className="form-error" role="alert">{error}</p>}

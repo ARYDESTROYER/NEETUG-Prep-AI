@@ -1,3 +1,5 @@
+import type { CurrentItem } from "./contracts";
+
 export type SectionClock = {
   localDeadlineMs: number;
 };
@@ -23,4 +25,27 @@ export function sectionRemainingSeconds(clock: SectionClock, localNowMs = Date.n
 
 export function fullMockSectionMustWait(mode: string | null | undefined, remaining: number | null) {
   return mode === "FULL_MOCK" && remaining !== null && remaining > 0;
+}
+
+export function reflectSavedAnswer(
+  item: CurrentItem,
+  saved: {
+    selectedOptionId: string | null;
+    omitted: boolean;
+    reviewFlag: boolean;
+    confidence: number | null;
+  },
+): CurrentItem {
+  const newlyAnswered = item.response.state === "UNANSWERED" ? 1 : 0;
+  return {
+    ...item,
+    answered_count: Math.min(item.section_item_count, item.answered_count + newlyAnswered),
+    response: {
+      ...item.response,
+      state: saved.omitted ? "OMITTED" : "ANSWERED",
+      selected_option_token: saved.omitted ? null : saved.selectedOptionId,
+      review_flag: saved.reviewFlag,
+      confidence: saved.confidence,
+    },
+  };
 }

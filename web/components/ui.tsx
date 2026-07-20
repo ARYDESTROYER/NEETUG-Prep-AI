@@ -2,6 +2,53 @@
 
 import Link from "next/link";
 import { ApiError } from "@/lib/api";
+import type { AssessmentLimitRecovery } from "@/lib/error-safety";
+
+function assessmentResetLabel(recovery: AssessmentLimitRecovery) {
+  if (recovery.retryAt) {
+    const reset = new Date(recovery.retryAt);
+    if (Number.isFinite(reset.getTime())) {
+      return new Intl.DateTimeFormat("en-IN", {
+        day: "numeric",
+        month: "short",
+        hour: "numeric",
+        minute: "2-digit",
+      }).format(reset);
+    }
+  }
+  const hours = Math.floor(recovery.retryAfterSeconds / 3_600);
+  const minutes = Math.max(1, Math.ceil((recovery.retryAfterSeconds % 3_600) / 60));
+  if (hours > 0) return `in about ${hours} hr${hours === 1 ? "" : "s"} ${minutes < 60 ? `${minutes} min` : ""}`.trim();
+  return `in about ${minutes} minute${minutes === 1 ? "" : "s"}`;
+}
+
+function AssessmentLimitState({ error }: { error: ApiError }) {
+  const recovery = error.assessmentLimit;
+  if (!recovery) return null;
+  const fullMockOnly = error.isDailyFullMockLimit;
+  const allocationSummary = recovery.limit !== null && recovery.attemptsUsed !== null
+    ? `${recovery.attemptsUsed} of ${recovery.limit} rolling allocation${recovery.limit === 1 ? "" : "s"} have been used.`
+    : "The rolling allocation has been used.";
+  return (
+    <div className="state-panel state-error state-allocation-limit" role="alert">
+      <p className="eyebrow">Saved work is safe</p>
+      <h2>{fullMockOnly ? "Today’s full-mock allocation is paused." : "New tests are paused for now."}</h2>
+      <p>{allocationSummary} New and abandoned attempts count; resuming an active attempt never consumes another allocation.</p>
+      <p className="fine-print">
+        {fullMockOnly ? "Another full mock" : "Another assessment"} becomes available in this rolling 24-hour window at <time dateTime={recovery.retryAt ?? undefined}>{assessmentResetLabel(recovery)}</time>.
+      </p>
+      <p>You can keep studying without creating another test: review the latest completed paper, revisit mistakes, or inspect the wider plan.</p>
+      <div className="button-row">
+        {recovery.latestCompletedAttemptId && (
+          <Link className="button" href={`/results/${recovery.latestCompletedAttemptId}`}>Review latest test</Link>
+        )}
+        <Link className="text-link" href="/mistakes">Review mistakes</Link>
+        <Link className="text-link" href="/plan">See study plan</Link>
+        {fullMockOnly && <Link className="text-link" href="/dashboard">Continue focused work</Link>}
+      </div>
+    </div>
+  );
+}
 
 export function LoadingState({ label = "Loading your next step…" }: { label?: string }) {
   return (
@@ -22,17 +69,22 @@ export function ErrorState({
   title?: string;
 }) {
   const apiError = error instanceof ApiError ? error : null;
+  const dailyAllocationLimit = Boolean(apiError?.isDailyAssessmentLimit || apiError?.isDailyFullMockLimit);
   const contentUnavailable = apiError?.isContentUnavailable;
   const offline = apiError?.isOffline;
+  if (apiError && dailyAllocationLimit) return <AssessmentLimitState error={apiError} />;
   return (
     <div className={`state-panel state-error ${contentUnavailable ? "state-content" : ""}`} role="alert">
       <p className="eyebrow">{offline ? "Connection interrupted" : contentUnavailable ? "Content not ready" : "Something went wrong"}</p>
-      <h2>{title ?? (contentUnavailable ? "No reviewed question set is available yet." : "We couldn’t load this safely.")}</h2>
+      <h2>{title ?? (contentUnavailable ? "No eligible question set is available yet." : "We couldn’t load this safely.")}</h2>
       <p>
         {error instanceof Error ? error.message : "Please try again. No answer or score was assumed saved."}
       </p>
+      {apiError?.retryAfterSeconds && (
+        <p className="fine-print">Try again in about {apiError.retryAfterSeconds} second{apiError.retryAfterSeconds === 1 ? "" : "s"}. Your completed work is already saved.</p>
+      )}
       {contentUnavailable && (
-        <p className="fine-print">Clarity never fills an exam with unreviewed or invented questions. An editor must publish operational content first.</p>
+        <p className="fine-print">Clarity never invents replacement questions. The configured content mode must supply enough eligible items before an exam can begin.</p>
       )}
       <div className="button-row">
         {retry && <button className="button" onClick={retry}>{contentUnavailable ? "Check again" : "Try again"}</button>}

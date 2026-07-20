@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from django.db import transaction
 from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 
 from assessments.models import Attempt, AttemptAnswer, ResponseEvent
 from learning.models import (
@@ -23,6 +24,7 @@ from learning.models import (
     StudyPlanStatus,
 )
 from learning.services import (
+    MISTAKE_REVIEW_RESURFACE_INTERVAL,
     EvidenceInput,
     assess_stagnation,
     classify_error_pattern,
@@ -30,6 +32,7 @@ from learning.services import (
     current_weightage_profile,
     generate_study_plan,
     independent_evidence_summary,
+    invalidated_full_mock_calibration,
     record_evidence,
 )
 from question_bank.models import ItemConcept
@@ -220,6 +223,12 @@ def invalidate_item_learning_evidence(item_version, *, reason: str) -> int:
         ).update(
             is_ready=False,
             out_of_distribution=True,
+            median_score=None,
+            lower_50=None,
+            upper_50=None,
+            lower_80=None,
+            upper_80=None,
+            calibration=invalidated_full_mock_calibration(),
             confidence_note=(
                 "Forecast locked because an item contributing evidence entered editorial review."
             ),
@@ -285,6 +294,40 @@ def _upsert_mistake(answer: AttemptAnswer, concept, error_pattern: str) -> None:
     entry.save()
 
 
+def _reschedule_fulfilled_mistake_obligations(
+    activity: PlanActivity,
+    *,
+    fulfilled_at: datetime,
+) -> None:
+    """Advance only the exact mistake due epochs frozen onto this review.
+
+    Mastery resolution is deliberately separate. A failed or omitted review can leave
+    the mistake unresolved, but fulfilling its current retrieval obligation must not
+    leave the same epoch immediately overdue. If another path already re-dated an entry,
+    the frozen epoch mismatch prevents this older activity from overwriting it.
+    """
+
+    metadata = activity.metadata or {}
+    if not metadata.get("mistake_retest"):
+        return
+    frozen_epochs = metadata.get("mistake_due_epochs")
+    if not isinstance(frozen_epochs, dict) or not frozen_epochs:
+        return
+    entries = MistakeEntry.objects.select_for_update().filter(
+        pk__in=frozen_epochs,
+        learner=activity.plan.learner,
+        status__in={MistakeStatus.OPEN, MistakeStatus.RETEST_DUE},
+    )
+    for entry in entries:
+        frozen_due_at = parse_datetime(str(frozen_epochs.get(str(entry.pk), "")))
+        if frozen_due_at is None or timezone.is_naive(frozen_due_at):
+            continue
+        if entry.due_at != frozen_due_at:
+            continue
+        entry.due_at = fulfilled_at + MISTAKE_REVIEW_RESURFACE_INTERVAL
+        entry.save(update_fields=["due_at", "updated_at"])
+
+
 @transaction.atomic
 def process_completed_attempt(attempt: Attempt) -> AttemptLearningOutcome:
     """Turn a completed deterministic assessment into idempotent learning state."""
@@ -299,15 +342,24 @@ def process_completed_attempt(attempt: Attempt) -> AttemptLearningOutcome:
 
     plan_activity_id = attempt.test_form.feature_snapshot.get("plan_activity_id")
     if plan_activity_id:
-        linked_activity = PlanActivity.objects.filter(
-            id=plan_activity_id,
-            plan__learner=attempt.learner,
-            test_form=attempt.test_form,
-            status__in={ActivityStatus.PENDING, ActivityStatus.IN_PROGRESS},
-        ).first()
+        linked_activity = (
+            PlanActivity.objects.select_for_update()
+            .filter(
+                id=plan_activity_id,
+                plan__learner=attempt.learner,
+                test_form=attempt.test_form,
+                status__in={ActivityStatus.PENDING, ActivityStatus.IN_PROGRESS},
+            )
+            .first()
+        )
         if linked_activity is not None:
+            fulfilled_at = attempt.completed_at or timezone.now()
+            _reschedule_fulfilled_mistake_obligations(
+                linked_activity,
+                fulfilled_at=fulfilled_at,
+            )
             linked_activity.status = ActivityStatus.COMPLETED
-            linked_activity.completed_at = attempt.completed_at or timezone.now()
+            linked_activity.completed_at = fulfilled_at
             linked_activity.save(update_fields=["status", "completed_at", "updated_at"])
             PlanActivityEvent.objects.create(
                 activity=linked_activity,
@@ -362,6 +414,34 @@ def process_completed_attempt(attempt: Attempt) -> AttemptLearningOutcome:
         is_omitted = answer.state != AttemptAnswer.State.ANSWERED
         is_correct = bool(answer.is_correct) if not is_omitted else False
         item_version = answer.form_item.item_version
+        repeated_exposure = LearningEvidence.objects.filter(
+            learner=attempt.learner,
+            attempt_answer__form_item__item_version=item_version,
+            attempt_answer__first_seen_at__isnull=False,
+            is_valid=True,
+        ).exists()
+        if repeated_exposure:
+            LearningEvidence.objects.create(
+                learner=attempt.learner,
+                concept=concept,
+                response_event=response_event,
+                attempt_answer=answer,
+                attempt_id_snapshot=attempt.pk,
+                is_correct=is_correct,
+                is_omitted=is_omitted,
+                is_assisted=assisted,
+                confidence=answer.confidence,
+                response_seconds=(answer.total_time_ms / 1000 if answer.total_time_ms else None),
+                evidence_weight=0.0,
+                counts_for_mastery=False,
+                error_pattern="REPEATED_EXPOSURE",
+                occurred_at=attempt.completed_at or timezone.now(),
+            )
+            evidence_created += 1
+            if not is_correct:
+                _upsert_mistake(answer, concept, "REPEATED_EXPOSURE")
+                mistakes_updated += 1
+            continue
         data = EvidenceInput(
             is_correct=is_correct,
             is_omitted=is_omitted,

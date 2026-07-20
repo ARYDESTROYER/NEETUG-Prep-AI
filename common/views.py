@@ -91,9 +91,10 @@ class ReadinessView(APIView):
         responses={200: ReadinessSerializer, 503: ReadinessSerializer},
     )
     def get(self, request) -> Response:
+        from assessments.exceptions import AssessmentNotFound
         from assessments.models import OutboxEvent
-        from curriculum.models import ExamBlueprint, ExamCycle
-        from question_bank.models import ItemConcept, ItemVersion
+        from assessments.public_scope import resolve_public_assessment_scope
+        from question_bank.services.reporting import content_readiness_report
 
         try:
             with connection.cursor() as cursor:
@@ -115,57 +116,39 @@ class ReadinessView(APIView):
         outbox_ok = False
         if database_ok:
             try:
-                cycle = (
-                    ExamCycle.objects.select_related("exam_family")
-                    .filter(
-                        exam_family__code=getattr(
-                            settings, "READINESS_EXAM_FAMILY_CODE", "neet-pg"
-                        ),
-                        exam_family__is_current=True,
-                        is_current=True,
-                        is_published=True,
+                scope = resolve_public_assessment_scope()
+                if scope.exam_cycle.exam_family.code != getattr(
+                    settings, "READINESS_EXAM_FAMILY_CODE", "neet-pg"
+                ):
+                    raise AssessmentNotFound(
+                        "The configured readiness family is not the public assessment family."
                     )
-                    .first()
+                report = content_readiness_report(exam_cycle=scope.exam_cycle)
+                exam_configuration_ok = bool(report.get("configuration_available"))
+                minimum_items = max(
+                    int(getattr(settings, "MIN_OPERATIONAL_ITEMS_FOR_READINESS", 180)),
+                    scope.blueprint.total_questions,
                 )
-                blueprint = None
-                if cycle is not None:
-                    blueprint = (
-                        ExamBlueprint.objects.select_related("scoring_policy")
-                        .filter(
-                            exam_cycle=cycle,
-                            is_current=True,
-                            is_published=True,
-                            scoring_policy__is_current=True,
-                            scoring_policy__is_published=True,
-                        )
-                        .first()
-                    )
-                exam_configuration_ok = blueprint is not None
-                if exam_configuration_ok and cycle is not None:
-                    operational_pool = (
-                        ItemVersion.objects.operational()
-                        .filter(
-                            concept_links__role=ItemConcept.Role.PRIMARY,
-                            concept_links__concept__is_current=True,
-                            concept_links__concept__is_active=True,
-                            concept_links__concept__topic__is_current=True,
-                            concept_links__concept__topic__is_active=True,
-                            concept_links__concept__topic__subject__is_current=True,
-                            concept_links__concept__topic__subject__is_active=True,
-                            concept_links__concept__topic__subject__exam_family=cycle.exam_family,
-                        )
-                        .distinct()
-                    )
-                    minimum_items = getattr(settings, "MIN_OPERATIONAL_ITEMS_FOR_READINESS", 180)
-                    operational_content_ok = (
-                        operational_pool.values("pk")[:minimum_items].count() >= minimum_items
-                    )
+                operational_content_ok = bool(
+                    report.get("content_serving_ready")
+                    and int(report.get("operational_items", 0)) >= minimum_items
+                )
                 backlog_cutoff = timezone.now() - timedelta(
                     seconds=getattr(settings, "OUTBOX_MAX_AGE_SECONDS", 300)
                 )
                 outbox_ok = not OutboxEvent.objects.filter(
                     processed_at__isnull=True,
+                    dead_lettered_at__isnull=True,
                     created_at__lte=backlog_cutoff,
+                ).exists()
+            except AssessmentNotFound:
+                exam_configuration_ok = False
+                operational_content_ok = False
+                outbox_ok = not OutboxEvent.objects.filter(
+                    processed_at__isnull=True,
+                    dead_lettered_at__isnull=True,
+                    created_at__lte=timezone.now()
+                    - timedelta(seconds=getattr(settings, "OUTBOX_MAX_AGE_SECONDS", 300)),
                 ).exists()
             except Exception:  # pragma: no cover - requires missing/corrupt schema
                 exam_configuration_ok = False

@@ -45,9 +45,12 @@ class QuestionBankStatsView(APIView):
     serializer_class = EmptyStaffRequestSerializer
 
     def get(self, request: Request) -> Response:
+        coverage_readiness = content_readiness_report()
+        blueprint_minimum = int(coverage_readiness.get("required_full_mock_items", 0) or 0)
         minimum_required = max(
             1,
             int(getattr(settings, "MIN_OPERATIONAL_ITEMS_FOR_READINESS", 180)),
+            blueprint_minimum,
         )
         pathfinder_minimum = 8
         operational_versions = ItemVersion.objects.operational()
@@ -95,7 +98,7 @@ class QuestionBankStatsView(APIView):
                     "full_mock_ready": operational_total >= minimum_required,
                     "readiness_threshold_met": operational_total >= minimum_required,
                 },
-                "coverage_readiness": content_readiness_report(),
+                "coverage_readiness": coverage_readiness,
                 "sources": ContentSource.objects.count(),
                 "versions_by_status": status_counts,
                 "versions_by_subject": [

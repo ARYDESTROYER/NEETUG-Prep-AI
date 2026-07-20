@@ -8,7 +8,7 @@ from django.core.management import call_command
 from django.core.management.base import CommandError
 
 from question_bank.data.sample_catalog import sample_records
-from question_bank.models import Item, ItemVersion
+from question_bank.models import ContentSource, Item, ItemVersion
 from question_bank.services.importer import import_question_bank, import_records
 
 pytestmark = pytest.mark.django_db
@@ -21,6 +21,17 @@ def first_sample() -> dict:
 def test_import_is_idempotent_and_defaults_to_draft(seeded_curriculum):
     record = first_sample()
     record["status"] = "OPERATIONAL"
+    record["question_style"] = "CLINICAL_VIGNETTE"
+    record["cognitive_level"] = "REASONING"
+    record["evidence_citations"] = [
+        {
+            "title": "Authoritative evidence fixture",
+            "publisher": "Fixture publisher",
+            "url": "https://example.org/evidence",
+            "locator": "Section 1",
+            "verified_on": "2026-07-14",
+        }
+    ]
 
     first = import_records([record])
     second = import_records([record])
@@ -32,8 +43,54 @@ def test_import_is_idempotent_and_defaults_to_draft(seeded_curriculum):
     version = ItemVersion.objects.get()
     assert version.status == ItemVersion.Status.DRAFT
     assert version.is_current is False
+    assert version.question_style == ItemVersion.QuestionStyle.CLINICAL_VIGNETTE
+    assert version.cognitive_level == ItemVersion.CognitiveLevel.REASONING
+    assert version.evidence_citations[0]["locator"] == "Section 1"
     assert version.options.count() == 4
     assert version.options.filter(is_correct=True).count() == 1
+
+
+@pytest.mark.parametrize(
+    "source_url",
+    [
+        "https://collegedunia.com/exams/neet-pg/question-paper",
+        "https://www.collegedunia.com/exams/neet-pg/question-paper-2024?origin=test",
+        "https://image-static.collegedunia.com/public/image/"
+        "NEET_PG_2025_Question_Paper_886678516337d30b4b692e892fd5518e.pdf",
+        "https://assets.collegedunia.com/public/image/"
+        "neet_pg_2023_1a48116a27c17169dfb5d22c9c7bc28e.pdf?download=1",
+        "https://images.collegedunia.com/public/college_data/images/entrance/sample_paper/"
+        "1642238047NEET%20PG%202016.pdf",
+        "https://assets.collegedunia.com/public/college_data/images/entrance/sample_paper/"
+        "1642238046NEET%20PG%202016%20Answer%20Key-converted.pdf",
+        "https://questions.collegedunia.com/questions/neutral-looking-solution-id",
+    ],
+)
+def test_import_rejects_collegedunia_question_origins_before_any_write(
+    seeded_curriculum,
+    source_url,
+):
+    record = first_sample()
+    confidential_stem = "CONFIDENTIAL-COLLEGEDUNIA-ORIGIN-FIXTURE"
+    record["stem"] = confidential_stem
+    record["source"].update(
+        {
+            "external_id": "neutral-source-identifier",
+            "title": "Neutral source title",
+            "citation": "Neutral source citation",
+            "url": source_url,
+            "provenance": "UNVERIFIED",
+        }
+    )
+
+    result = import_records([record])
+
+    assert result.failed == 1
+    assert "blocked from question or answer ingestion" in result.errors[0]["error"]
+    assert confidential_stem not in result.errors[0]["error"]
+    assert ContentSource.objects.count() == 0
+    assert Item.objects.count() == 0
+    assert ItemVersion.objects.count() == 0
 
 
 def test_import_cannot_fabricate_human_approvals_or_operational_content(seeded_curriculum):
@@ -127,6 +184,38 @@ def test_importer_rejects_string_booleans_and_out_of_range_difficulty(seeded_cur
     assert Item.objects.count() == 0
 
 
+def test_importer_rejects_unknown_question_classification(seeded_curriculum):
+    invalid_style = first_sample()
+    invalid_style["question_style"] = "TRICK_QUESTION"
+    invalid_level = first_sample()
+    invalid_level["external_id"] = "SAMPLE-INVALID-COGNITIVE-LEVEL"
+    invalid_level["cognitive_level"] = "GUESSING"
+
+    result = import_records([invalid_style, invalid_level])
+
+    assert result.failed == 2
+    assert Item.objects.count() == 0
+
+
+def test_importer_rejects_malformed_structured_evidence(seeded_curriculum):
+    record = first_sample()
+    record["evidence_citations"] = [
+        {
+            "title": "Unsafe evidence",
+            "publisher": "Fixture publisher",
+            "url": "javascript:alert(1)",
+            "locator": "Section 1",
+            "verified_on": "not-a-date",
+        }
+    ]
+
+    result = import_records([record])
+
+    assert result.failed == 1
+    assert "valid HTTPS URL" in result.errors[0]["error"]
+    assert Item.objects.count() == 0
+
+
 def test_changed_import_creates_revision_without_mutating_first(seeded_curriculum):
     record = first_sample()
     assert import_records([record]).created == 1
@@ -142,6 +231,27 @@ def test_changed_import_creates_revision_without_mutating_first(seeded_curriculu
     assert original.version_number == 1
     assert "Additional original" not in original.explanation
     assert original.item.versions.get(version_number=2).status == ItemVersion.Status.DRAFT
+
+
+def test_importing_an_older_payload_again_creates_a_latest_immutable_revision(
+    seeded_curriculum,
+):
+    original_record = first_sample()
+    assert import_records([original_record]).created == 1
+
+    revised_record = copy.deepcopy(original_record)
+    revised_record["explanation"] += " A temporary independently authored revision."
+    assert import_records([revised_record]).revised == 1
+
+    reverted = import_records([original_record])
+
+    assert reverted.revised == 1
+    versions = list(
+        ItemVersion.objects.order_by("version_number").values_list("version_number", "content_hash")
+    )
+    assert [version_number for version_number, _ in versions] == [1, 2, 3]
+    assert versions[0][1] == versions[2][1]
+    assert versions[1][1] != versions[2][1]
 
 
 @pytest.mark.parametrize(

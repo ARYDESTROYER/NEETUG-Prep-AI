@@ -11,13 +11,12 @@ from django.contrib.auth import (
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 from rest_framework import permissions, status
-from rest_framework.exceptions import AuthenticationFailed, ValidationError
+from rest_framework.exceptions import APIException, AuthenticationFailed, ValidationError
 from rest_framework.response import Response
-from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
 from accounts.authentication import GuestTokenAuthentication
-from accounts.models import Learner, LearnerSession
+from accounts.models import Learner, LearnerIdentityTransition, LearnerSession
 from accounts.serializers import (
     AITutorConsentSerializer,
     AnonymousLearnerSerializer,
@@ -31,10 +30,23 @@ from accounts.serializers import (
 from accounts.services import (
     LearnerDeletionAuthenticationError,
     LearnerDeletionError,
+    LearnerIdentityConflict,
+    LearnerIdentityTransitionError,
+    continue_guest_as_account,
     delete_learner_data,
 )
+from accounts.throttling import GatewayPeerSafetyThrottle, TrustedGatewayScopedRateThrottle
 
 User = get_user_model()
+
+
+class AccountContinuationConflict(APIException):
+    status_code = status.HTTP_409_CONFLICT
+    default_detail = (
+        "This account already has learning history. Your guest progress remains active and "
+        "unchanged; explicit history reconciliation is required."
+    )
+    default_code = "account_history_conflict"
 
 
 def _token_payload(learner: Learner, session: LearnerSession, raw_token: str) -> dict:
@@ -54,12 +66,33 @@ def _create_user(*, email: str, password: str):
         raise ValidationError({"email": "An account with this email already exists."}) from exc
 
 
+def _optional_anonymous_identity(request) -> tuple[Learner, LearnerSession] | None:
+    """Resolve a usable guest bearer without making public auth routes depend on it.
+
+    Invalid, expired, or account tokens must not prevent a user with valid credentials
+    from logging in. A valid anonymous token is returned only as an optional continuation
+    capability.
+    """
+
+    try:
+        identity = GuestTokenAuthentication().authenticate(request)
+    except AuthenticationFailed:
+        return None
+    if identity is None:
+        return None
+    learner, session = identity
+    if session.kind != LearnerSession.Kind.ANONYMOUS or learner.user_id is not None:
+        return None
+    return learner, session
+
+
 class AnonymousLearnerView(APIView):
     serializer_class = AnonymousLearnerSerializer
     permission_classes = (permissions.AllowAny,)
     authentication_classes = ()
-    throttle_classes = (ScopedRateThrottle,)
+    throttle_classes = (TrustedGatewayScopedRateThrottle, GatewayPeerSafetyThrottle)
     throttle_scope = "auth_anonymous"
+    gateway_safety_scope = "auth_gateway_safety"
 
     @transaction.atomic
     def post(self, request) -> Response:
@@ -77,15 +110,42 @@ class RegisterView(APIView):
     serializer_class = RegistrationSerializer
     permission_classes = (permissions.AllowAny,)
     authentication_classes = ()
-    throttle_classes = (ScopedRateThrottle,)
+    throttle_classes = (TrustedGatewayScopedRateThrottle, GatewayPeerSafetyThrottle)
     throttle_scope = "auth_register"
+    gateway_safety_scope = "auth_gateway_safety"
 
     @transaction.atomic
     def post(self, request) -> Response:
         serializer = RegistrationSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        data = serializer.validated_data
+        data = dict(serializer.validated_data)
         user = _create_user(email=data.pop("email"), password=data.pop("password"))
+        guest_identity = _optional_anonymous_identity(request)
+        if guest_identity is not None:
+            guest, guest_session = guest_identity
+            explicit_preferences = {
+                field: data[field]
+                for field in ("timezone", "daily_minutes", "target_score", "onboarding_metadata")
+                if field in request.data and field in data
+            }
+            try:
+                transition = continue_guest_as_account(
+                    guest_learner_id=guest.pk,
+                    guest_session_id=guest_session.pk,
+                    user_id=user.pk,
+                    kind=LearnerIdentityTransition.Kind.REGISTER_NEW_ACCOUNT,
+                    preference_updates=explicit_preferences,
+                )
+            except LearnerIdentityTransitionError as exc:
+                raise ValidationError(str(exc)) from exc
+            return Response(
+                _token_payload(
+                    transition.learner,
+                    transition.session,
+                    transition.raw_token,
+                ),
+                status=status.HTTP_201_CREATED,
+            )
         learner = Learner.objects.create(user=user, **data)
         session, raw_token = LearnerSession.objects.issue(
             learner=learner,
@@ -98,8 +158,9 @@ class LoginView(APIView):
     serializer_class = LoginSerializer
     permission_classes = (permissions.AllowAny,)
     authentication_classes = ()
-    throttle_classes = (ScopedRateThrottle,)
+    throttle_classes = (TrustedGatewayScopedRateThrottle, GatewayPeerSafetyThrottle)
     throttle_scope = "auth_login"
+    gateway_safety_scope = "auth_gateway_safety"
 
     def post(self, request) -> Response:
         serializer = LoginSerializer(data=request.data)
@@ -112,6 +173,27 @@ class LoginView(APIView):
         )
         if authenticated_user is None:
             raise AuthenticationFailed("Invalid email or password.")
+        guest_identity = _optional_anonymous_identity(request)
+        if guest_identity is not None:
+            guest, guest_session = guest_identity
+            try:
+                transition = continue_guest_as_account(
+                    guest_learner_id=guest.pk,
+                    guest_session_id=guest_session.pk,
+                    user_id=authenticated_user.pk,
+                    kind=LearnerIdentityTransition.Kind.CONTINUE_EXISTING_ACCOUNT,
+                )
+            except LearnerIdentityConflict as exc:
+                raise AccountContinuationConflict() from exc
+            except LearnerIdentityTransitionError as exc:
+                raise AuthenticationFailed(str(exc)) from exc
+            return Response(
+                _token_payload(
+                    transition.learner,
+                    transition.session,
+                    transition.raw_token,
+                )
+            )
         learner, _created = Learner.objects.get_or_create(user=authenticated_user)
         session, raw_token = LearnerSession.objects.issue(
             learner=learner,
@@ -123,8 +205,9 @@ class LoginView(APIView):
 class ClaimView(APIView):
     serializer_class = ClaimSerializer
     permission_classes = (permissions.IsAuthenticated,)
-    throttle_classes = (ScopedRateThrottle,)
+    throttle_classes = (TrustedGatewayScopedRateThrottle, GatewayPeerSafetyThrottle)
     throttle_scope = "auth_claim"
+    gateway_safety_scope = "auth_gateway_safety"
 
     @transaction.atomic
     def post(self, request) -> Response:
@@ -134,37 +217,25 @@ class ClaimView(APIView):
             request_session, LearnerSession
         ):
             raise ValidationError("Claiming requires an anonymous learner token.")
-        learner = Learner.objects.select_for_update().get(pk=request_learner.pk)
-        current_session = LearnerSession.objects.select_for_update().get(pk=request_session.pk)
-        if (
-            current_session.learner_id != learner.pk
-            or current_session.kind != LearnerSession.Kind.ANONYMOUS
-            or learner.user_id is not None
-        ):
-            raise ValidationError("Only an unclaimed anonymous learner can be claimed.")
-        if current_session.revoked_at is not None or current_session.is_expired():
-            raise AuthenticationFailed("The anonymous learner token is no longer valid.")
-
         serializer = ClaimSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         user = _create_user(**serializer.validated_data)
-        learner.user = user
-        learner.save(update_fields=("user", "updated_at"))
-        revoked_at = timezone.now()
-        LearnerSession.objects.filter(
-            learner=learner,
-            kind=LearnerSession.Kind.ANONYMOUS,
-            revoked_at__isnull=True,
-        ).exclude(pk=current_session.pk).update(
-            revoked_at=revoked_at,
-            updated_at=revoked_at,
+        try:
+            transition = continue_guest_as_account(
+                guest_learner_id=request_learner.pk,
+                guest_session_id=request_session.pk,
+                user_id=user.pk,
+                kind=LearnerIdentityTransition.Kind.CLAIM_NEW_ACCOUNT,
+            )
+        except LearnerIdentityTransitionError as exc:
+            raise ValidationError(str(exc)) from exc
+        return Response(
+            _token_payload(
+                transition.learner,
+                transition.session,
+                transition.raw_token,
+            )
         )
-        current_session.revoke(at=revoked_at)
-        replacement, raw_token = LearnerSession.objects.issue(
-            learner=learner,
-            kind=LearnerSession.Kind.ACCOUNT,
-        )
-        return Response(_token_payload(learner, replacement, raw_token))
 
 
 class LogoutView(APIView):

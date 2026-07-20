@@ -34,7 +34,8 @@ test("server-renders the evidence-aware landing page", async () => {
   assert.match(html, /ten-minute diagnostic/i);
   assert.match(html, /NEET-PG/i);
   assert.match(html, /Start without an account/i);
-  assert.match(html, /reviewed question/i);
+  assert.match(html, /configured content mode/i);
+  assert.doesNotMatch(html, /reviewed question/i);
   assert.doesNotMatch(html, /Your site is taking shape|Codex is working|react-loading-skeleton/i);
   assert.doesNotMatch(html, /10,000\+ students|guaranteed rank|99% success/i);
 });
@@ -59,7 +60,7 @@ test("public identity routes are independently renderable", async () => {
   assert.match(registerPassword, /\bminlength="12"/i);
   assert.match(diagnosticHtml, /Ten-minute Pathfinder/i);
   assert.match(diagnosticHtml, /No account required/i);
-  assert.match(diagnosticHtml, /operational reviewed content is unavailable/i);
+  assert.match(diagnosticHtml, /configured content mode cannot supply enough eligible questions/i);
 });
 
 test("protected routes render a session-safe restoration state", async () => {

@@ -1,12 +1,12 @@
 import vinext from "vinext";
 import { defineConfig } from "vite";
-import { sites } from "./build/sites-vite-plugin";
+import { sites } from "./vite-plugins/sites";
 
 // macOS Seatbelt blocks FSEvents, so Codex previews need polling for HMR.
 const isCodexSeatbeltSandbox = process.env.CODEX_SANDBOX === "seatbelt";
 
 const localWorkerVars = Object.fromEntries(
-  ["BACKEND_API_BASE_URL", "AI_CONSENT_VERSION"]
+  ["BACKEND_API_BASE_URL", "AI_CONSENT_VERSION", "GATEWAY_CLIENT_IDENTITY_SECRET"]
     .map((key) => [key, process.env[key]] as const)
     .filter((entry): entry is readonly [string, string] => Boolean(entry[1])),
 );
@@ -17,8 +17,8 @@ const localBindingConfig = {
 };
 
 export default defineConfig(async ({ command }) => {
-  // Keep Wrangler and Miniflare state project-local. These are non-secret tool
-  // settings; application environment belongs in ignored `.env*` files.
+  // Keep Wrangler and Miniflare state project-local. Application environment,
+  // including server-only secrets, belongs in ignored `.env*` files.
   process.env.WRANGLER_WRITE_LOGS ??= "false";
   process.env.WRANGLER_LOG_PATH ??= ".wrangler/logs";
   process.env.MINIFLARE_REGISTRY_PATH ??= ".wrangler/registry";

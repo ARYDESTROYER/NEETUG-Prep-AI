@@ -4,12 +4,19 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
+from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from accounts.models import Learner, LearnerSession
-from assessments.models import Attempt, ItemReport, OutboxEvent, QuestionMessage
+from accounts.models import Learner, LearnerIdentityTransition, LearnerSession
+from assessments.models import (
+    Attempt,
+    ItemReport,
+    OutboxEvent,
+    QuestionMessage,
+    ResponseEvent,
+)
 from question_bank.models import EditorialQueueEntry
 
 
@@ -19,6 +26,163 @@ class LearnerDeletionError(ValueError):
 
 class LearnerDeletionAuthenticationError(LearnerDeletionError):
     pass
+
+
+class LearnerIdentityTransitionError(ValueError):
+    pass
+
+
+class LearnerIdentityConflict(LearnerIdentityTransitionError):
+    """The destination learner already owns evidence that must not be discarded."""
+
+
+@dataclass(frozen=True)
+class LearnerIdentityTransitionResult:
+    learner: Learner
+    session: LearnerSession
+    raw_token: str
+    retired_learner_id: str | None
+
+
+_LEARNER_PREFERENCE_FIELDS = frozenset(
+    {
+        "timezone",
+        "daily_minutes",
+        "target_score",
+        "onboarding_metadata",
+    }
+)
+
+
+def _learner_owns_history(*, learner: Learner) -> bool:
+    """Return whether a learner owns anything other than revocable sessions.
+
+    Discovering reverse relations from the model keeps this safety gate closed when
+    a new learner-owned table or direct profile field is added. A destination may be
+    retired only when its profile has default values, it has never been a canonical
+    transition identity, and every related table except sessions is empty. No attempt,
+    evidence, preference, consent, plan, forecast, report, or tutor record is ever
+    reassigned or deleted by identity continuation.
+    """
+
+    ignored_profile_fields = {"id", "user", "created_at", "updated_at"}
+    for field in Learner._meta.concrete_fields:
+        if field.name in ignored_profile_fields:
+            continue
+        if getattr(learner, field.attname) != field.get_default():
+            return True
+    if LearnerIdentityTransition.objects.filter(canonical_learner_id_snapshot=learner.pk).exists():
+        return True
+    for relation in Learner._meta.related_objects:
+        related_model = relation.related_model
+        if isinstance(related_model, str):
+            # App-ready reverse relations are resolved model classes. Treat an
+            # unexpectedly unresolved relation as owned history so retirement
+            # remains fail-closed.
+            return True
+        if related_model is LearnerSession:
+            continue
+        relation_field_name = relation.field.name
+        if related_model._base_manager.filter(**{f"{relation_field_name}_id": learner.pk}).exists():
+            return True
+    return False
+
+
+@transaction.atomic
+def continue_guest_as_account(
+    *,
+    guest_learner_id: Any,
+    guest_session_id: Any,
+    user_id: Any,
+    kind: str,
+    preference_updates: dict[str, Any] | None = None,
+) -> LearnerIdentityTransitionResult:
+    """Attach an authenticated account to a guest without rewriting learning evidence.
+
+    A new account, an account with no learner, or an account whose learner owns only
+    sessions can safely adopt the guest learner UUID. When both learner records own
+    educational history, the transaction fails closed and preserves both graphs for
+    a future explicit reconciliation workflow.
+    """
+
+    if kind not in LearnerIdentityTransition.Kind.values:
+        raise LearnerIdentityTransitionError("Unknown learner identity transition kind.")
+    preference_updates = preference_updates or {}
+    unknown_fields = preference_updates.keys() - _LEARNER_PREFERENCE_FIELDS
+    if unknown_fields:
+        raise LearnerIdentityTransitionError("Unsupported learner preference update.")
+
+    try:
+        guest = (
+            Learner.objects.select_for_update(of=("self",))
+            .select_related("user")
+            .get(pk=guest_learner_id)
+        )
+        request_session = LearnerSession.objects.select_for_update().get(pk=guest_session_id)
+    except (Learner.DoesNotExist, LearnerSession.DoesNotExist) as exc:
+        raise LearnerIdentityTransitionError(
+            "The anonymous learner session is no longer available."
+        ) from exc
+
+    now = timezone.now()
+    if (
+        request_session.learner_id != guest.pk
+        or request_session.kind != LearnerSession.Kind.ANONYMOUS
+        or request_session.revoked_at is not None
+        or request_session.is_expired(at=now)
+        or guest.user_id is not None
+    ):
+        raise LearnerIdentityTransitionError(
+            "Only a current anonymous learner session can continue into an account."
+        )
+
+    User = get_user_model()
+    try:
+        user = User._default_manager.select_for_update().get(pk=user_id)
+    except User.DoesNotExist as exc:
+        raise LearnerIdentityTransitionError("The destination account is unavailable.") from exc
+    if not user.is_active:
+        raise LearnerIdentityTransitionError("The destination account is inactive.")
+
+    destination = Learner.objects.select_for_update(of=("self",)).filter(user_id=user.pk).first()
+    retired_learner_id: str | None = None
+    if destination is not None:
+        if destination.pk == guest.pk:
+            raise LearnerIdentityTransitionError(
+                "The anonymous learner has already continued into this account."
+            )
+        if _learner_owns_history(learner=destination):
+            raise LearnerIdentityConflict(
+                "This account and this guest both have learning history; neither was changed."
+            )
+        retired_learner_id = str(destination.pk)
+        destination.delete()
+
+    for field, value in preference_updates.items():
+        setattr(guest, field, value)
+    guest.user = user
+    guest.save(update_fields=("user", *preference_updates.keys(), "updated_at"))
+
+    LearnerSession.objects.filter(learner=guest, revoked_at__isnull=True).update(
+        revoked_at=now,
+        updated_at=now,
+    )
+    replacement, raw_token = LearnerSession.objects.issue(
+        learner=guest,
+        kind=LearnerSession.Kind.ACCOUNT,
+    )
+    LearnerIdentityTransition.objects.create(
+        kind=kind,
+        canonical_learner_id_snapshot=guest.pk,
+        retired_learner_id_snapshot=retired_learner_id,
+        request_session_id_snapshot=request_session.pk,
+    )
+    return LearnerIdentityTransitionResult(
+        learner=guest,
+        session=replacement,
+        raw_token=raw_token,
+        retired_learner_id=retired_learner_id,
+    )
 
 
 @dataclass(frozen=True)
@@ -73,6 +237,12 @@ def delete_learner_data(
         updated_at=timezone.now(),
     )
     outbox_events_deleted, _ = outbox_events.delete()
+
+    # ResponseEvent is append-only during ordinary product operation, but privacy
+    # erasure must remove it before cascading through AttemptSection. Its protected
+    # section reference otherwise prevents Django's collector from deleting the
+    # learner even though both the event and section belong to that learner.
+    ResponseEvent.objects.filter(learner=learner).delete()
 
     learner_id_text = str(learner.id)
     learner.delete()

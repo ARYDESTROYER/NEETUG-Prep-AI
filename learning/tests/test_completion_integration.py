@@ -18,6 +18,7 @@ from assessments.services import (
 from assessments.tests.helpers import create_environment
 from learning.integration import invalidate_item_learning_evidence
 from learning.models import (
+    ActivityStatus,
     ActivityType,
     ForecastSnapshot,
     LearnerConceptState,
@@ -77,7 +78,6 @@ def test_completed_attempt_outbox_idempotently_drives_learning_plan_and_mistakes
     assert result == {"seen": 1, "processed": 1, "failed": 0}
     assert LearningEvidence.objects.filter(learner=learner).count() == 3
     assert MistakeEntry.objects.filter(learner=learner).count() == 1
-
     invalidated = invalidate_item_learning_evidence(
         first.item_version,
         reason="EDITORIAL_REVIEW_PENDING",
@@ -105,6 +105,114 @@ def test_completed_attempt_outbox_idempotently_drives_learning_plan_and_mistakes
     assert second == {"seen": 0, "processed": 0, "failed": 0}
     assert LearningEvidence.objects.filter(learner=learner).count() == 3
     assert MistakeEntry.objects.filter(learner=learner).count() == 1
+
+
+def test_completed_review_advances_only_the_exact_frozen_mistake_due_epoch():
+    environment = create_environment(total_questions=2, item_count=4, subject_count=2)
+    learner = Learner.objects.create()
+    now = timezone.now()
+    first = MistakeEntry.objects.create(
+        learner=learner,
+        item_version=environment.items[0],
+        concept=environment.concepts[0],
+        source_attempt_id=uuid4(),
+        error_pattern="KNOWLEDGE_GAP",
+        status=MistakeStatus.RETEST_DUE,
+        due_at=now - timedelta(hours=2),
+        last_seen_at=now - timedelta(days=1),
+    )
+    second = MistakeEntry.objects.create(
+        learner=learner,
+        item_version=environment.items[1],
+        concept=environment.concepts[0],
+        source_attempt_id=uuid4(),
+        error_pattern="KNOWLEDGE_GAP",
+        status=MistakeStatus.RETEST_DUE,
+        due_at=now - timedelta(hours=1),
+        last_seen_at=now - timedelta(days=1),
+    )
+    plan = generate_study_plan(learner, environment.exam_cycle, now=now)
+    activity = plan.activities.get(
+        activity_type=ActivityType.DUE_REVIEW,
+        metadata__mistake_retest=True,
+    )
+    assert set(activity.metadata["mistake_due_epochs"]) == {str(first.pk), str(second.pk)}
+
+    redated_second_due_at = now + timedelta(days=5)
+    second.due_at = redated_second_due_at
+    second.save(update_fields=["due_at", "updated_at"])
+    form = assemble_test_form(
+        exam_cycle=environment.exam_cycle,
+        blueprint=environment.blueprint,
+        weightage_profile=environment.weightage_profile,
+        mode=AssessmentForm.Mode.TARGETED,
+        learner=learner,
+        weak_subject_ids=[environment.subjects[0].pk],
+        target_concept_ids=[environment.concepts[0].pk],
+        question_count=1,
+        feature_snapshot={
+            "plan_activity_id": str(activity.pk),
+            "mistake_retest": True,
+            "mistake_entry_ids": [str(first.pk), str(second.pk)],
+        },
+    )
+    activity.test_form = form
+    activity.status = ActivityStatus.IN_PROGRESS
+    activity.save(update_fields=["test_form", "status", "updated_at"])
+    attempt = create_attempt(learner=learner, test_form=form)
+    start_attempt(attempt_id=attempt.pk, learner=learner, now=now)
+    complete_attempt(attempt_id=attempt.pk, learner=learner, now=now + timedelta(minutes=1))
+
+    assert process_assessment_outbox() == {"seen": 1, "processed": 1, "failed": 0}
+    attempt.refresh_from_db()
+    first.refresh_from_db()
+    second.refresh_from_db()
+    assert first.due_at == attempt.completed_at + timedelta(days=2)
+    assert second.due_at == redated_second_due_at
+
+
+def test_repeated_item_exposure_is_retained_but_cannot_inflate_mastery_evidence():
+    environment = create_environment(total_questions=1, item_count=1, subject_count=1)
+    learner = Learner.objects.create()
+    form = assemble_test_form(
+        exam_cycle=environment.exam_cycle,
+        blueprint=environment.blueprint,
+        weightage_profile=environment.weightage_profile,
+        mode=AssessmentForm.Mode.MIXED,
+        learner=learner,
+        question_count=1,
+    )
+
+    for index in range(2):
+        attempt = create_attempt(learner=learner, test_form=form)
+        started_at = timezone.now() + timedelta(minutes=index)
+        start_attempt(attempt_id=attempt.pk, learner=learner, now=started_at)
+        delivery = get_current_item(attempt_id=attempt.pk, learner=learner)
+        correct = delivery.form_item.item_version.options.get(is_correct=True)
+        record_response(
+            attempt_id=attempt.pk,
+            learner=learner,
+            item_version_id=delivery.form_item.item_version_id,
+            selected_option_id=correct.pk,
+            idempotency_key=f"repeat-exposure-{index}",
+            now=started_at + timedelta(seconds=5),
+        )
+        complete_attempt(
+            attempt_id=attempt.pk,
+            learner=learner,
+            now=started_at + timedelta(seconds=10),
+        )
+        assert process_assessment_outbox()["failed"] == 0
+
+    evidence = LearningEvidence.objects.filter(learner=learner).order_by("occurred_at")
+    assert evidence.count() == 2
+    assert evidence.filter(counts_for_mastery=True).count() == 1
+    repeated = evidence.get(counts_for_mastery=False)
+    assert repeated.error_pattern == "REPEATED_EXPOSURE"
+    assert repeated.evidence_weight == 0
+    state = LearnerConceptState.objects.get(learner=learner)
+    assert state.evidence_count == 1
+    assert state.unassisted_evidence_count == 1
 
 
 def test_editorial_invalidation_reconciles_unsupported_deprioritization_and_plan():

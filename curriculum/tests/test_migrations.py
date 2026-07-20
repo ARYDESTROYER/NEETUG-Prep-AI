@@ -7,6 +7,14 @@ from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
 
 
+@pytest.fixture(autouse=True)
+def restore_current_migration_state():
+    """Keep migration tests from leaking a historical schema to later tests."""
+    yield
+    executor = MigrationExecutor(connection)
+    executor.migrate(executor.loader.graph.leaf_nodes())
+
+
 @pytest.mark.django_db(transaction=True)
 def test_0002_backfills_existing_neetpg_2026_rows():
     executor = MigrationExecutor(connection)
@@ -96,3 +104,38 @@ def test_0002_backfills_existing_neetpg_2026_rows():
     assert unrelated.section_count_may_vary is False
     assert unrelated.format_caveat == ""
     assert unrelated.syllabus_basis == ""
+
+
+@pytest.mark.django_db(transaction=True)
+def test_0003_backfills_one_foundation_domain_and_links_legacy_topics():
+    executor = MigrationExecutor(connection)
+    executor.migrate([("curriculum", "0002_examblueprint_delivery_language_and_more")])
+    old_apps = executor.loader.project_state(
+        [("curriculum", "0002_examblueprint_delivery_language_and_more")]
+    ).apps
+    ExamFamily = old_apps.get_model("curriculum", "ExamFamily")
+    Subject = old_apps.get_model("curriculum", "Subject")
+    Topic = old_apps.get_model("curriculum", "Topic")
+    family = ExamFamily.objects.create(code="domain-backfill", name="Domain backfill")
+    subject = Subject.objects.create(
+        exam_family=family,
+        code="legacy-subject",
+        name="Legacy subject",
+        source_title="Legacy taxonomy",
+    )
+    topic = Topic.objects.create(
+        subject=subject,
+        code="legacy-topic",
+        name="Legacy topic",
+    )
+
+    executor = MigrationExecutor(connection)
+    executor.migrate([("curriculum", "0003_add_domain_taxonomy")])
+    new_apps = executor.loader.project_state([("curriculum", "0003_add_domain_taxonomy")]).apps
+    Domain = new_apps.get_model("curriculum", "Domain")
+    migrated_topic = new_apps.get_model("curriculum", "Topic").objects.get(pk=topic.pk)
+    domain = Domain.objects.get(subject_id=subject.pk, code="legacy-subject-foundations")
+
+    assert migrated_topic.domain_id == domain.pk
+    assert domain.source_title == "Legacy taxonomy"
+    assert "0003 domain backfill" in domain.source_notes

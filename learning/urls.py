@@ -8,6 +8,7 @@ from learning.views import (
     MistakeRetestProvisionView,
     NextActionSkipView,
     NextActionView,
+    PreparednessView,
     ProgressView,
     ProvisionNextActionView,
     StagnationOverrideView,
@@ -32,6 +33,7 @@ urlpatterns = [
         name="mistake-retest-provision",
     ),
     path("me/forecast/", ForecastView.as_view(), name="forecast"),
+    path("me/preparedness/", PreparednessView.as_view(), name="preparedness"),
     path("me/progress/", ProgressView.as_view(), name="progress"),
     path("me/strategy-decisions/", StrategyDecisionsView.as_view(), name="strategy-decisions"),
     path(

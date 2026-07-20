@@ -4,12 +4,14 @@ from datetime import date, datetime
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
-from django.core.management.base import BaseCommand
+from django.core.exceptions import ValidationError
+from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 
 from curriculum.models import (
     BlueprintSection,
     Concept,
+    Domain,
     ExamBlueprint,
     ExamCycle,
     ExamFamily,
@@ -19,6 +21,7 @@ from curriculum.models import (
     WeightageEntry,
     WeightageProfile,
 )
+from curriculum.weightage_evidence import seed_weightage_evidence
 
 OFFICIAL_SOURCE_TITLE = "NBEMS NEET-PG 2026 Information Bulletin v2.1"
 OFFICIAL_SOURCE_URL = "https://drive.google.com/file/d/1WmFcaFZhEAaRFrBBgTGUENX81cQwQkVT/view"
@@ -60,6 +63,94 @@ SUBJECT_ALLOCATIONS = (
     ("radiodiagnosis", "Radiodiagnosis", 4),
 )
 
+# Internal navigation scaffold, not an official NBEMS weightage or syllabus partition. These
+# domains make external candidate mapping explicit without inventing a topic/concept match.
+DOMAIN_ALLOCATIONS: dict[str, tuple[tuple[str, str], ...]] = {
+    "anatomy": (
+        ("general-anatomy", "General Anatomy"),
+        ("embryology", "Embryology"),
+        ("histology", "Histology"),
+    ),
+    "physiology": (("general-physiology", "General Physiology"),),
+    "biochemistry": (
+        ("general-biochemistry", "General Biochemistry"),
+        ("genetics", "Genetics"),
+    ),
+    "pharmacology": (("general-pharmacology", "General Pharmacology"),),
+    "pathology": (
+        ("cytology", "Cytology"),
+        ("pathological-anatomy", "Pathological Anatomy"),
+    ),
+    "microbiology": (
+        ("general-microbiology", "General Microbiology"),
+        ("immunology", "Immunology"),
+        ("parasitology", "Parasitology"),
+    ),
+    "forensic-medicine": (("forensic-medicine-toxicology", "Forensic Medicine and Toxicology"),),
+    "community-medicine": (
+        ("epidemiology", "Epidemiology"),
+        ("occupational-medicine", "Occupational Medicine"),
+    ),
+    "general-medicine": (
+        ("emergency-medicine", "Emergency Medicine"),
+        ("cardiology", "Cardiology"),
+        ("endocrinology-metabolism", "Endocrinology and Metabolism"),
+        ("hematology", "Hematology"),
+        ("hepato-gastroenterology", "Hepato-Gastroenterology"),
+        ("infectious-diseases", "Infectious Diseases"),
+        ("nephro-urology", "Nephro-Urology"),
+        ("neurology", "Neurology"),
+        ("pulmonology", "Pulmonology"),
+        ("rheumatology", "Rheumatology"),
+    ),
+    "pediatrics": (("general-pediatrics", "General Pediatrics"),),
+    "psychiatry": (("general-psychiatry", "General Psychiatry"),),
+    "dermatology": (("general-dermatology", "General Dermatology"),),
+    "general-surgery": (("general-surgery", "General Surgery"),),
+    "ophthalmology": (("general-ophthalmology", "General Ophthalmology"),),
+    "ent": (("otorhinolaryngology", "Otorhinolaryngology (ENT)"),),
+    "obstetrics-gynaecology": (("gynaecology-obstetrics", "Gynaecology and Obstetrics"),),
+    "orthopedics": (
+        ("general-orthopedics", "General Orthopedics"),
+        ("rehabilitation", "Rehabilitation"),
+    ),
+    "anaesthesiology": (("general-anaesthesiology", "General Anaesthesiology"),),
+    "radiodiagnosis": (("general-radiodiagnosis", "General Radiodiagnosis"),),
+}
+
+
+def _exact_versioned_row(
+    model,
+    *,
+    lookup: dict,
+    expected: dict,
+    create_overrides: dict | None = None,
+):
+    """Return an exact immutable version or create it without rewriting an existing row."""
+
+    existing = model.objects.filter(**lookup).first()
+    if existing is not None:
+        mismatches = [
+            field
+            for field, expected_value in expected.items()
+            if getattr(existing, field) != expected_value
+        ]
+        if mismatches:
+            raise CommandError(
+                f"Existing {model._meta.label} version differs in immutable fields: "
+                f"{', '.join(sorted(mismatches))}. Create a new version instead of reseeding."
+            )
+        return existing, False
+
+    create_values = {**expected, **(create_overrides or {})}
+    try:
+        return model.objects.create(**lookup, **create_values), True
+    except ValidationError as exc:
+        raise CommandError(
+            f"Cannot append {model._meta.label} to a published curriculum aggregate; "
+            "create a new parent version."
+        ) from exc
+
 
 class Command(BaseCommand):
     help = "Idempotently seed the versioned NEET-PG 2026 curriculum and exam blueprint."
@@ -88,11 +179,14 @@ class Command(BaseCommand):
                 **official_source,
             },
         )
-        scoring, _ = ScoringPolicy.objects.update_or_create(
-            exam_family=family,
-            code="neet-pg-2026-standard",
-            version=1,
-            defaults={
+        scoring, _ = _exact_versioned_row(
+            ScoringPolicy,
+            lookup={
+                "exam_family": family,
+                "code": "neet-pg-2026-standard",
+                "version": 1,
+            },
+            expected={
                 "name": "NEET-PG 2026 +4/-1/0",
                 "marks_correct": Decimal("4.00"),
                 "marks_incorrect": Decimal("-1.00"),
@@ -101,11 +195,13 @@ class Command(BaseCommand):
                 "is_published": True,
                 **official_source,
             },
+            create_overrides={"is_published": False},
         )
-        cycle, _ = ExamCycle.objects.update_or_create(
-            code="neet-pg-2026",
-            version=1,
-            defaults={
+        scoring.publish()
+        cycle, _ = _exact_versioned_row(
+            ExamCycle,
+            lookup={"code": "neet-pg-2026", "version": 1},
+            expected={
                 "exam_family": family,
                 "name": "NEET-PG 2026",
                 "starts_at": datetime(2026, 8, 30, 9, 0, tzinfo=ZoneInfo("Asia/Kolkata")),
@@ -118,12 +214,17 @@ class Command(BaseCommand):
                 "is_published": True,
                 **official_source,
             },
+            create_overrides={"is_published": False},
         )
-        blueprint, _ = ExamBlueprint.objects.update_or_create(
-            exam_cycle=cycle,
-            code="neet-pg-2026-official",
-            version=1,
-            defaults={
+        cycle.publish()
+        blueprint, _ = _exact_versioned_row(
+            ExamBlueprint,
+            lookup={
+                "exam_cycle": cycle,
+                "code": "neet-pg-2026-official",
+                "version": 1,
+            },
+            expected={
                 "scoring_policy": scoring,
                 "name": "NEET-PG 2026 official format",
                 "total_questions": 180,
@@ -141,14 +242,18 @@ class Command(BaseCommand):
                 "is_published": True,
                 **official_source,
             },
+            create_overrides={"is_published": False},
         )
 
         for position, letter in enumerate("ABCDE", start=1):
-            BlueprintSection.objects.update_or_create(
-                blueprint=blueprint,
-                code=f"section-{letter.lower()}",
-                version=1,
-                defaults={
+            _exact_versioned_row(
+                BlueprintSection,
+                lookup={
+                    "blueprint": blueprint,
+                    "code": f"section-{letter.lower()}",
+                    "version": 1,
+                },
+                expected={
                     "name": f"Section {letter}",
                     "position": position,
                     "question_count": 36,
@@ -158,6 +263,7 @@ class Command(BaseCommand):
                     **official_source,
                 },
             )
+        blueprint.publish()
 
         subjects: dict[str, Subject] = {}
         taxonomy_source = {
@@ -180,11 +286,79 @@ class Command(BaseCommand):
                     **taxonomy_source,
                 },
             )
+            domain, _ = Domain.objects.update_or_create(
+                subject=subject,
+                code=f"{code}-foundations",
+                version=1,
+                defaults={
+                    "name": f"{name} foundations",
+                    "description": (
+                        "Initial subject domain anchor; expand only with reviewed taxonomy."
+                    ),
+                    "display_order": 1,
+                    "is_active": True,
+                    "is_current": True,
+                    **taxonomy_source,
+                },
+            )
+            for domain_order, (domain_code, domain_name) in enumerate(
+                DOMAIN_ALLOCATIONS[code], start=2
+            ):
+                detailed_domain, _ = Domain.objects.update_or_create(
+                    subject=subject,
+                    code=domain_code,
+                    version=1,
+                    defaults={
+                        "name": domain_name,
+                        "description": (
+                            "Internal candidate-mapping domain; requires editorial taxonomy review."
+                        ),
+                        "display_order": domain_order,
+                        "is_active": True,
+                        "is_current": True,
+                        **taxonomy_source,
+                    },
+                )
+                anchor_topic, _ = Topic.objects.update_or_create(
+                    subject=subject,
+                    code=f"{domain_code}-review-anchor",
+                    version=1,
+                    defaults={
+                        "domain": detailed_domain,
+                        "name": f"{domain_name} review anchor",
+                        "description": (
+                            "Broad internal navigation anchor for human-reviewed domain-level "
+                            "candidate mappings; it is not a claim of fine-grained topic coverage."
+                        ),
+                        "display_order": domain_order,
+                        "is_active": True,
+                        "is_current": True,
+                        **taxonomy_source,
+                    },
+                )
+                Concept.objects.update_or_create(
+                    topic=anchor_topic,
+                    code=f"{domain_code}-broad-review",
+                    version=1,
+                    defaults={
+                        "name": f"Broad {domain_name} review",
+                        "description": (
+                            "Coarse human-review target for a source row known only at domain "
+                            "level; replace with a sourced concept before fine-grained claims."
+                        ),
+                        "learning_objectives": [],
+                        "display_order": 1,
+                        "is_active": True,
+                        "is_current": True,
+                        **taxonomy_source,
+                    },
+                )
             topic, _ = Topic.objects.update_or_create(
                 subject=subject,
                 code=f"{code}-foundations",
                 version=1,
                 defaults={
+                    "domain": domain,
                     "name": f"{name} foundations",
                     "description": "Initial taxonomy anchor; expand only with reviewed source material.",
                     "display_order": 1,
@@ -209,11 +383,14 @@ class Command(BaseCommand):
             )
             subjects[code] = subject
 
-        profile, _ = WeightageProfile.objects.update_or_create(
-            blueprint=blueprint,
-            code="neet-pg-2026-editorial-allocation-v1",
-            version=1,
-            defaults={
+        profile, _ = _exact_versioned_row(
+            WeightageProfile,
+            lookup={
+                "blueprint": blueprint,
+                "code": "neet-pg-2026-editorial-allocation-v1",
+                "version": 1,
+            },
+            expected={
                 "name": "LOW-CONFIDENCE EDITORIAL subject allocation (planning only)",
                 "provenance": WeightageProfile.Provenance.EDITORIAL,
                 "is_official": False,
@@ -231,13 +408,17 @@ class Command(BaseCommand):
                 "source_verified_at": VERIFIED_AT,
                 "source_notes": "Never present this profile as official or guaranteed weightage.",
             },
+            create_overrides={"is_published": False},
         )
         for code, _name, questions in SUBJECT_ALLOCATIONS:
-            WeightageEntry.objects.update_or_create(
-                profile=profile,
-                subject=subjects[code],
-                version=1,
-                defaults={
+            _exact_versioned_row(
+                WeightageEntry,
+                lookup={
+                    "profile": profile,
+                    "subject": subjects[code],
+                    "version": 1,
+                },
+                expected={
                     "expected_questions": questions,
                     "confidence": Decimal("0.35"),
                     "minimum_coverage_questions": max(1, min(3, questions // 3)),
@@ -250,9 +431,15 @@ class Command(BaseCommand):
 
         blueprint.validate_sections()
         profile.validate_entries()
+        profile.publish()
+        evidence_stats = seed_weightage_evidence(profile)
         self.stdout.write(
             self.style.SUCCESS(
                 "Seeded NEET-PG 2026: 180 questions, 5 sections, 19 disciplines; "
-                "weightage is LOW-CONFIDENCE EDITORIAL and NOT OFFICIAL."
+                "weightage is LOW-CONFIDENCE EDITORIAL and NOT OFFICIAL. "
+                f"Evidence ledger: {evidence_stats['sources_created']} source(s), "
+                f"{evidence_stats['observations_created']} observation(s), "
+                f"{evidence_stats['artifacts_created']} artifact receipt(s), and "
+                f"{evidence_stats['memberships_created']} grouped membership(s) appended."
             )
         )

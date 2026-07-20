@@ -1,20 +1,32 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal
 from typing import Any
+from urllib.parse import urlsplit
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
 
+from question_bank.media_assets import (
+    MediaAssetValidationError,
+    normalize_media_assets,
+    verified_media_bytes,
+)
 from question_bank.models import (
     ContentReviewDecision,
     ContentSource,
+    ExternalCandidateAdaptationDecision,
     ItemConcept,
     ItemOption,
     ItemVersion,
     ReviewStatus,
     normalize_stem,
+)
+from question_bank.services.review_fingerprints import (
+    content_source_review_fingerprint,
+    item_version_review_fingerprint,
 )
 
 PROHIBITED_PROVENANCE_PHRASES = (
@@ -138,6 +150,83 @@ def validate_item_version(version: ItemVersion) -> ValidationReport:
             "A traceable source citation is required.",
             "source_citation",
         )
+    if not isinstance(version.evidence_citations, list):
+        _issue(
+            issues,
+            "EVIDENCE_CITATIONS_INVALID",
+            "Structured evidence citations must be an array.",
+            "evidence_citations",
+        )
+    else:
+        for index, citation in enumerate(version.evidence_citations, start=1):
+            if not isinstance(citation, dict):
+                _issue(
+                    issues,
+                    "EVIDENCE_CITATION_INVALID",
+                    f"Evidence citation {index} must be an object.",
+                    "evidence_citations",
+                )
+                continue
+            required = ("title", "publisher", "url", "locator", "verified_on")
+            if any(not str(citation.get(field, "")).strip() for field in required):
+                _issue(
+                    issues,
+                    "EVIDENCE_CITATION_FIELDS_MISSING",
+                    f"Evidence citation {index} is missing required fields.",
+                    "evidence_citations",
+                )
+                continue
+            try:
+                parsed = urlsplit(str(citation["url"]).strip())
+            except ValueError:
+                parsed = None
+            if parsed is None or parsed.scheme != "https" or not parsed.netloc:
+                _issue(
+                    issues,
+                    "EVIDENCE_CITATION_URL_INVALID",
+                    f"Evidence citation {index} requires a valid HTTPS URL.",
+                    "evidence_citations",
+                )
+            try:
+                date.fromisoformat(str(citation["verified_on"]).strip())
+            except ValueError:
+                _issue(
+                    issues,
+                    "EVIDENCE_CITATION_DATE_INVALID",
+                    f"Evidence citation {index} has an invalid verification date.",
+                    "evidence_citations",
+                )
+            evidence_date = str(citation.get("evidence_date", "")).strip()
+            if evidence_date:
+                try:
+                    date.fromisoformat(evidence_date)
+                except ValueError:
+                    _issue(
+                        issues,
+                        "EVIDENCE_DATE_INVALID",
+                        f"Evidence citation {index} has an invalid evidence date.",
+                        "evidence_citations",
+                    )
+    try:
+        media_assets = normalize_media_assets(version.media_assets)
+    except MediaAssetValidationError as exc:
+        _issue(
+            issues,
+            "MEDIA_ASSETS_INVALID",
+            str(exc),
+            "media_assets",
+        )
+        media_assets = []
+    for index, asset in enumerate(media_assets, start=1):
+        try:
+            verified_media_bytes(asset)
+        except MediaAssetValidationError as exc:
+            _issue(
+                issues,
+                "MEDIA_ASSET_INTEGRITY_FAILED",
+                f"Media asset {index} failed integrity validation: {exc}",
+                "media_assets",
+            )
     if not version.rights_holder.strip() or not version.license_name.strip():
         _issue(
             issues,
@@ -314,22 +403,70 @@ def validate_item_version(version: ItemVersion) -> ValidationReport:
         code_prefix="RIGHTS_REVIEW",
     )
 
-    approved_item_gates = set(
-        ContentReviewDecision.objects.filter(
-            item_version=version,
-            decision=ReviewStatus.APPROVED,
-            gate__in=ContentReviewDecision.ITEM_GATES,
-        ).values_list("gate", flat=True)
-    )
-    approved_source_gates = set(
-        ContentReviewDecision.objects.filter(
-            source=version.source,
-            decision=ReviewStatus.APPROVED,
-            gate__in=ContentReviewDecision.SOURCE_GATES,
-        ).values_list("gate", flat=True)
-    )
+    item_target_fingerprint = item_version_review_fingerprint(version)
+    source_target_fingerprint = content_source_review_fingerprint(version.source)
+    if not version.review_target_fingerprint:
+        _issue(
+            issues,
+            "ITEM_REVIEW_TARGET_MISSING",
+            "The item review target fingerprint is missing.",
+            "review_target_fingerprint",
+            "GATE",
+        )
+    elif version.review_target_fingerprint != item_target_fingerprint:
+        _issue(
+            issues,
+            "ITEM_REVIEW_TARGET_STALE",
+            "The item content no longer matches its reviewed target fingerprint.",
+            "review_target_fingerprint",
+            "GATE",
+        )
+    if not version.source.review_target_fingerprint:
+        _issue(
+            issues,
+            "SOURCE_REVIEW_TARGET_MISSING",
+            "The source review target fingerprint is missing.",
+            "source.review_target_fingerprint",
+            "GATE",
+        )
+    elif version.source.review_target_fingerprint != source_target_fingerprint:
+        _issue(
+            issues,
+            "SOURCE_REVIEW_TARGET_STALE",
+            "The source content no longer matches its reviewed target fingerprint.",
+            "source.review_target_fingerprint",
+            "GATE",
+        )
+
+    item_gate_fields = {
+        ContentReviewDecision.Gate.MEDICAL: (
+            "medical_review_status",
+            "medical_reviewer",
+            "medical_reviewed_at",
+        ),
+        ContentReviewDecision.Gate.ITEM_WRITING: (
+            "item_writing_review_status",
+            "item_writing_reviewer",
+            "item_writing_reviewed_at",
+        ),
+        ContentReviewDecision.Gate.ITEM_SOURCE: (
+            "source_review_status",
+            "source_reviewer",
+            "source_reviewed_at",
+        ),
+        ContentReviewDecision.Gate.ITEM_RIGHTS: (
+            "rights_review_status",
+            "rights_reviewer",
+            "rights_reviewed_at",
+        ),
+    }
     for gate in ContentReviewDecision.ITEM_GATES:
-        if gate not in approved_item_gates:
+        latest = (
+            ContentReviewDecision.objects.filter(item_version=version, gate=gate)
+            .order_by("-decided_at", "-created_at", "-pk")
+            .first()
+        )
+        if latest is None:
             _issue(
                 issues,
                 f"{gate}_AUDIT_MISSING",
@@ -337,12 +474,81 @@ def validate_item_version(version: ItemVersion) -> ValidationReport:
                 "review_decisions",
                 "GATE",
             )
+            continue
+        if latest.decision != ReviewStatus.APPROVED:
+            _issue(
+                issues,
+                f"{gate}_AUDIT_NOT_APPROVED",
+                f"The latest {ContentReviewDecision.Gate(gate).label} decision is not approved.",
+                "review_decisions",
+                "GATE",
+            )
+        if not latest.target_fingerprint or latest.target_fingerprint != item_target_fingerprint:
+            _issue(
+                issues,
+                f"{gate}_AUDIT_STALE",
+                f"The {ContentReviewDecision.Gate(gate).label} decision does not match the "
+                "current item content.",
+                "review_decisions",
+                "GATE",
+            )
+        status_field, reviewer_field, reviewed_at_field = item_gate_fields[gate]
+        if (
+            getattr(version, status_field) != latest.decision
+            or getattr(version, reviewer_field) != latest.reviewer
+            or getattr(version, reviewed_at_field) != latest.decided_at
+        ):
+            _issue(
+                issues,
+                f"{gate}_AUDIT_PROJECTION_MISMATCH",
+                f"The {ContentReviewDecision.Gate(gate).label} projection does not match its "
+                "latest append-only decision.",
+                status_field,
+                "GATE",
+            )
     for gate in ContentReviewDecision.SOURCE_GATES:
-        if gate not in approved_source_gates:
+        latest = (
+            ContentReviewDecision.objects.filter(source=version.source, gate=gate)
+            .order_by("-decided_at", "-created_at", "-pk")
+            .first()
+        )
+        if latest is None:
             _issue(
                 issues,
                 f"{gate}_AUDIT_MISSING",
                 f"An append-only {ContentReviewDecision.Gate(gate).label} approval is required.",
+                "source.review_decisions",
+                "GATE",
+            )
+            continue
+        if latest.decision != ReviewStatus.APPROVED:
+            _issue(
+                issues,
+                f"{gate}_AUDIT_NOT_APPROVED",
+                f"The latest {ContentReviewDecision.Gate(gate).label} decision is not approved.",
+                "source.review_decisions",
+                "GATE",
+            )
+        if not latest.target_fingerprint or latest.target_fingerprint != source_target_fingerprint:
+            _issue(
+                issues,
+                f"{gate}_AUDIT_STALE",
+                f"The {ContentReviewDecision.Gate(gate).label} decision does not match the "
+                "current source content.",
+                "source.review_decisions",
+                "GATE",
+            )
+        projected = (
+            version.source.approval_status
+            if gate == ContentReviewDecision.Gate.SOURCE_EDITORIAL
+            else version.source.rights_status
+        )
+        if projected != latest.decision:
+            _issue(
+                issues,
+                f"{gate}_AUDIT_PROJECTION_MISMATCH",
+                f"The {ContentReviewDecision.Gate(gate).label} projection does not match its "
+                "latest append-only decision.",
                 "source.review_decisions",
                 "GATE",
             )
@@ -354,6 +560,12 @@ def validate_item_version(version: ItemVersion) -> ValidationReport:
 def create_revision(version: ItemVersion, **overrides: Any) -> ItemVersion:
     """Clone an item version and its children; never edit the serving record."""
 
+    if version.external_provenance_id or version.external_adaptation_id:
+        raise ValidationError(
+            "Externally sourced items require a new reviewed external adaptation revision."
+        )
+    if {"external_provenance", "external_adaptation"}.intersection(overrides):
+        raise ValidationError("External lineage cannot be supplied through generic revisioning.")
     item = version.item
     latest = (
         ItemVersion.objects.select_for_update()
@@ -367,6 +579,10 @@ def create_revision(version: ItemVersion, **overrides: Any) -> ItemVersion:
         "explanation": version.explanation,
         "source": version.source,
         "source_citation": version.source_citation,
+        "evidence_citations": version.evidence_citations,
+        "media_assets": version.media_assets,
+        "question_style": version.question_style,
+        "cognitive_level": version.cognitive_level,
         "difficulty": version.difficulty,
         "estimated_seconds": version.estimated_seconds,
         "rights_holder": version.rights_holder,
@@ -416,6 +632,54 @@ def promote_to_operational(version: ItemVersion) -> ItemVersion:
     locked = (
         ItemVersion.objects.select_for_update().select_related("item", "source").get(pk=version.pk)
     )
+    list(locked.options.select_for_update().order_by("pk").values_list("pk", flat=True))
+    list(locked.concept_links.select_for_update().order_by("pk").values_list("pk", flat=True))
+    if (
+        locked.external_provenance_id
+        and locked.external_provenance.snapshot.rights_status != ContentSource.RightsStatus.APPROVED
+    ):
+        raise ValidationError(
+            {
+                "item_version": [
+                    "The linked external dataset snapshot does not have current rights approval."
+                ]
+            }
+        )
+    if locked.external_provenance_id:
+        if not locked.external_adaptation_id:
+            raise ValidationError(
+                {"item_version": ["External item is missing its approved adaptation lineage."]}
+            )
+        adaptation = locked.external_adaptation
+        if adaptation.computed_payload_hash() != adaptation.payload_hash:
+            raise ValidationError({"item_version": ["External adaptation hash mismatch."]})
+        approvals = set(
+            adaptation.decisions.filter(
+                decision=ReviewStatus.APPROVED,
+                content_hash_snapshot=adaptation.payload_hash,
+            ).values_list("gate", flat=True)
+        )
+        if approvals != set(ExternalCandidateAdaptationDecision.Gate.values):
+            raise ValidationError(
+                {"item_version": ["External adaptation approvals are incomplete or stale."]}
+            )
+        from question_bank.services.external_candidates import (
+            ExternalCandidateImportError,
+            _assert_adaptation_approved,
+            _assert_current_approved_rights_decision,
+            _assert_snapshot_complete_for_rights,
+        )
+
+        try:
+            _assert_snapshot_complete_for_rights(locked.external_provenance.snapshot)
+            _assert_current_approved_rights_decision(locked.external_provenance.snapshot)
+            _assert_adaptation_approved(
+                adaptation=adaptation,
+                candidate=adaptation.candidate,
+                provenance=locked.external_provenance,
+            )
+        except ExternalCandidateImportError as exc:
+            raise ValidationError({"item_version": [str(exc)]}) from exc
     report = validate_item_version(locked)
     if not report.is_publishable:
         raise ValidationError({"item_version": [issue.message for issue in report.issues]})
@@ -433,8 +697,5 @@ def promote_to_operational(version: ItemVersion) -> ItemVersion:
 
     locked.status = ItemVersion.Status.OPERATIONAL
     locked.is_current = True
-    locked.save(
-        update_fields=("status", "is_current", "updated_at"),
-        _allow_operational_transition=True,
-    )
+    locked.save_base(update_fields=("status", "is_current", "updated_at"))
     return locked

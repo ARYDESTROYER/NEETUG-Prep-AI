@@ -26,7 +26,7 @@ export default function Home() {
             </div>
             <p className="editorial-kicker">Cardiovascular physiology</p>
             <h2>Rebuild the pressure–volume loop before another timed set.</h2>
-            <p>A short reviewed lesson comes first. An unassisted transfer check follows after spacing.</p>
+            <p>A short source-backed lesson comes first. An unassisted transfer check follows after spacing.</p>
             <div className="path-lines" aria-hidden="true">
               <span className="done" />
               <span className="current" />
@@ -48,7 +48,7 @@ export default function Home() {
           </div>
           <ol className="method-list">
             <li><span>01</span><div><h3>Measure broadly</h3><p>The Pathfinder samples fundamentals and distinguishes omissions, pacing, fragile confidence, and knowledge gaps.</p></div></li>
-            <li><span>02</span><div><h3>Teach the boundary</h3><p>Reviewed material and source links explain the smallest prerequisite that unlocks the weak concept.</p></div></li>
+            <li><span>02</span><div><h3>Teach the boundary</h3><p>Source-backed material and evidence links explain the smallest prerequisite that unlocks the weak concept.</p></div></li>
             <li><span>03</span><div><h3>Verify independently</h3><p>Fresh, unassisted questions—not assisted practice—drive readiness forecasts and mistake resolution.</p></div></li>
             <li><span>04</span><div><h3>Rebalance honestly</h3><p>Weightage informs priority, while low-return stagnant areas can move to sentinel review instead of consuming every day.</p></div></li>
           </ol>
@@ -61,7 +61,7 @@ export default function Home() {
           </div>
           <div className="evidence-grid">
             <article><h3>Forecasts earn their visibility</h3><p>Expected marks remain locked until enough concepts have fresh independent evidence. Ranges are provisional, never rank promises.</p></article>
-            <article><h3>Question quality is fail-closed</h3><p>If reviewed operational content is unavailable, the test does not silently substitute generated questions.</p></article>
+            <article><h3>Question quality is fail-closed</h3><p>If the configured content mode cannot supply enough eligible items, the test does not silently invent replacements.</p></article>
             <article><h3>The full mock stays yours</h3><p>Take a current full mock whenever you choose. The daily plan will not hide its true uninterrupted time cost.</p></article>
           </div>
         </section>

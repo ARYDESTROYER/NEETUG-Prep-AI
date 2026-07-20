@@ -6,6 +6,8 @@ from django.urls import reverse
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
+from assessments.citations import learner_citation_display
+from assessments.item_context import learner_selection_rationale, learner_source_display
 from assessments.models import (
     Attempt,
     AttemptResult,
@@ -15,7 +17,10 @@ from assessments.models import (
     ResponseEvent,
     TestForm,
 )
+from assessments.opaque_tokens import option_token, question_token
 from assessments.services.delivery import CurrentDelivery
+from question_bank.media_assets import learner_media_assets
+from question_bank.services.content_access import frozen_content_access
 
 
 class AssessmentCreateSerializer(serializers.Serializer):
@@ -60,6 +65,7 @@ class AssessmentCreateSerializer(serializers.Serializer):
 
 class FullMockCreateSerializer(serializers.Serializer):
     exam_cycle_id = serializers.UUIDField(required=False)
+    replace_attempt_id = serializers.UUIDField(required=False)
     idempotency_key = serializers.CharField(max_length=128, required=False, allow_blank=True)
 
 
@@ -71,6 +77,7 @@ class SectionCompleteSerializer(serializers.Serializer):
 
 class AssessmentReviewSerializer(serializers.Serializer):
     attempt_id = serializers.UUIDField(read_only=True)
+    content_access = serializers.DictField(read_only=True)
     items = serializers.ListField(child=serializers.DictField(), read_only=True)
 
 
@@ -83,12 +90,16 @@ class AttemptSerializer(serializers.ModelSerializer):
     current_section_id = serializers.UUIDField(read_only=True, allow_null=True)
     fresh_items_only = serializers.SerializerMethodField()
     score_comparability = serializers.SerializerMethodField()
+    content_access = serializers.SerializerMethodField()
 
     def get_fresh_items_only(self, obj: Attempt) -> bool:
         return bool(obj.test_form.assembly_policy.get("fresh_items_only", False))
 
     def get_score_comparability(self, obj: Attempt) -> str:
         return str(obj.test_form.feature_snapshot.get("score_comparability", "fresh"))
+
+    def get_content_access(self, obj: Attempt) -> dict[str, Any]:
+        return frozen_content_access(obj.test_form)
 
     class Meta:
         model = Attempt
@@ -103,6 +114,7 @@ class AttemptSerializer(serializers.ModelSerializer):
             "current_section_id",
             "fresh_items_only",
             "score_comparability",
+            "content_access",
             "started_at",
             "completed_at",
             "abandoned_at",
@@ -203,25 +215,44 @@ class AssessmentHistoryPageSerializer(serializers.Serializer):
     results = AssessmentHistoryItemSerializer(many=True, read_only=True)
 
 
+class CurrentItemQuerySerializer(serializers.Serializer):
+    question_token = serializers.CharField(max_length=64, required=False)
+    position = serializers.IntegerField(min_value=1, max_value=180, required=False)
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        attrs = super().validate(attrs)
+        if "question_token" in attrs and "position" in attrs:
+            raise serializers.ValidationError("Choose question_token or position, not both.")
+        return attrs
+
+
 class CurrentItemSerializer(serializers.Serializer):
     attempt_id = serializers.SerializerMethodField()
-    item_version_id = serializers.SerializerMethodField()
+    question_token = serializers.SerializerMethodField()
     global_position = serializers.SerializerMethodField()
     section_position = serializers.SerializerMethodField()
     stem = serializers.SerializerMethodField()
+    media = serializers.SerializerMethodField()
     options = serializers.SerializerMethodField()
     section = serializers.SerializerMethodField()
     server_time = serializers.DateTimeField(read_only=True)
     remaining_seconds = serializers.IntegerField(read_only=True)
     answered_count = serializers.IntegerField(read_only=True)
     section_item_count = serializers.IntegerField(read_only=True)
+    navigation = serializers.SerializerMethodField()
     response = serializers.SerializerMethodField()
+    why_asked = serializers.SerializerMethodField()
+    source: Any = serializers.SerializerMethodField()
+    content_access = serializers.SerializerMethodField()
 
     def get_attempt_id(self, obj: CurrentDelivery) -> str:
         return str(obj.attempt.pk)
 
-    def get_item_version_id(self, obj: CurrentDelivery) -> str:
-        return str(obj.form_item.item_version_id)
+    def get_question_token(self, obj: CurrentDelivery) -> str:
+        return question_token(
+            attempt_id=obj.attempt.pk,
+            form_item_id=obj.form_item.pk,
+        )
 
     def get_global_position(self, obj: CurrentDelivery) -> int:
         return obj.form_item.global_position
@@ -232,11 +263,26 @@ class CurrentItemSerializer(serializers.Serializer):
     def get_stem(self, obj: CurrentDelivery) -> str:
         return obj.form_item.item_version.stem
 
+    def get_media(self, obj: CurrentDelivery) -> list[dict[str, Any]]:
+        public_question_token = question_token(
+            attempt_id=obj.attempt.pk,
+            form_item_id=obj.form_item.pk,
+        )
+        return learner_media_assets(
+            obj.form_item.item_version.media_assets,
+            attempt_id=obj.attempt.pk,
+            question_token=public_question_token,
+        )
+
     def get_options(self, obj: CurrentDelivery) -> list[dict[str, str]]:
         by_id = {str(option.pk): option for option in obj.form_item.item_version.options.all()}
         return [
             {
-                "id": option_id,
+                "token": option_token(
+                    attempt_id=obj.attempt.pk,
+                    form_item_id=obj.form_item.pk,
+                    option_id=option_id,
+                ),
                 "display_label": chr(ord("A") + index),
                 "text": by_id[option_id].text,
             }
@@ -245,31 +291,69 @@ class CurrentItemSerializer(serializers.Serializer):
 
     def get_section(self, obj: CurrentDelivery) -> dict[str, Any]:
         section = obj.section_state.section
+        total_sections = obj.attempt.test_form.sections.count()
         return {
             "id": str(section.pk),
             "code": section.code,
             "name": section.name,
             "position": section.position,
+            "total_sections": total_sections,
+            "is_final": section.position == total_sections,
             "item_count": section.item_count,
             "is_time_locked": section.is_time_locked,
             "deadline_at": obj.section_state.deadline_at,
         }
 
+    def get_navigation(self, obj: CurrentDelivery) -> list[dict[str, Any]]:
+        return [
+            {
+                "question_token": question_token(
+                    attempt_id=obj.attempt.pk,
+                    form_item_id=entry.form_item.pk,
+                ),
+                "position": entry.form_item.position,
+                "global_position": entry.form_item.global_position,
+                "state": entry.state,
+                "review_flag": entry.review_flag,
+                "is_current": entry.form_item.pk == obj.form_item.pk,
+            }
+            for entry in obj.navigation
+        ]
+
     def get_response(self, obj: CurrentDelivery) -> dict[str, Any]:
         return {
             "state": obj.answer.state,
-            "selected_option_id": (
-                str(obj.answer.selected_option_id) if obj.answer.selected_option_id else None
+            "selected_option_token": (
+                option_token(
+                    attempt_id=obj.attempt.pk,
+                    form_item_id=obj.form_item.pk,
+                    option_id=obj.answer.selected_option_id,
+                )
+                if obj.answer.selected_option_id
+                else None
             ),
             "review_flag": obj.answer.review_flag,
             "confidence": obj.answer.confidence,
             "answer_change_count": obj.answer.answer_change_count,
         }
 
+    def get_why_asked(self, obj: CurrentDelivery) -> dict[str, Any]:
+        return learner_selection_rationale(obj.form_item)
+
+    def get_source(self, obj: CurrentDelivery) -> dict[str, Any]:
+        return learner_source_display(obj.form_item)
+
+    def get_content_access(self, obj: CurrentDelivery) -> dict[str, Any]:
+        return frozen_content_access(obj.attempt.test_form)
+
 
 class ResponseInputSerializer(serializers.Serializer):
     idempotency_key = serializers.CharField(max_length=128, required=False)
-    selected_option_id = serializers.UUIDField(required=False, allow_null=True)
+    selected_option_token = serializers.CharField(
+        max_length=64,
+        required=False,
+        allow_null=True,
+    )
     omitted = serializers.BooleanField(required=False, default=False)
     review_flag = serializers.BooleanField(required=False, default=False)
     confidence = serializers.IntegerField(min_value=1, max_value=5, required=False, allow_null=True)
@@ -283,28 +367,45 @@ class ResponseInputSerializer(serializers.Serializer):
 
     def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
         attrs = super().validate(attrs)
-        selected = attrs.get("selected_option_id")
+        selected = attrs.get("selected_option_token")
         omitted = attrs.get("omitted", False)
         if omitted and selected is not None:
             raise serializers.ValidationError(
-                "An omitted response cannot include selected_option_id."
+                "An omitted response cannot include selected_option_token."
             )
         if not omitted and selected is None:
-            raise serializers.ValidationError("Provide selected_option_id or set omitted to true.")
+            raise serializers.ValidationError(
+                "Provide selected_option_token or set omitted to true."
+            )
         return attrs
 
 
 class ResponseReceiptSerializer(serializers.ModelSerializer):
-    item_version_id = serializers.UUIDField(source="form_item.item_version_id", read_only=True)
-    selected_option_id = serializers.UUIDField(read_only=True, allow_null=True)
+    question_token = serializers.SerializerMethodField()
+    selected_option_token = serializers.SerializerMethodField()
+
+    def get_question_token(self, obj: ResponseEvent) -> str:
+        return question_token(
+            attempt_id=obj.attempt_id,
+            form_item_id=obj.form_item_id,
+        )
+
+    def get_selected_option_token(self, obj: ResponseEvent) -> str | None:
+        if obj.selected_option_id is None:
+            return None
+        return option_token(
+            attempt_id=obj.attempt_id,
+            form_item_id=obj.form_item_id,
+            option_id=obj.selected_option_id,
+        )
 
     class Meta:
         model = ResponseEvent
         fields = (
             "id",
-            "item_version_id",
+            "question_token",
             "response_state",
-            "selected_option_id",
+            "selected_option_token",
             "server_received_at",
             "latency_ms",
             "answer_change_count",
@@ -342,15 +443,26 @@ class ItemReportInputSerializer(serializers.Serializer):
 
 
 class ItemReportSerializer(serializers.ModelSerializer):
-    item_version_id = serializers.UUIDField(source="form_item.item_version_id", read_only=True)
+    question_token = serializers.SerializerMethodField()
+
+    def get_question_token(self, obj: ItemReport) -> str:
+        return question_token(
+            attempt_id=obj.attempt_id,
+            form_item_id=obj.form_item_id,
+        )
 
     class Meta:
         model = ItemReport
-        fields = ("id", "item_version_id", "category", "details", "status", "created_at")
+        fields = ("id", "question_token", "category", "details", "status", "created_at")
         read_only_fields = fields
 
 
 class QuestionMessageSerializer(serializers.ModelSerializer):
+    citations = serializers.SerializerMethodField()
+
+    def get_citations(self, obj: QuestionMessage) -> list[dict[str, str]]:
+        return learner_citation_display(obj.citations)
+
     class Meta:
         model = QuestionMessage
         fields = ("id", "role", "content", "status", "citations", "created_at")
@@ -359,15 +471,21 @@ class QuestionMessageSerializer(serializers.ModelSerializer):
 
 class QuestionThreadSerializer(serializers.ModelSerializer):
     attempt_id = serializers.UUIDField(read_only=True)
-    item_version_id = serializers.UUIDField(source="form_item.item_version_id", read_only=True)
+    question_token = serializers.SerializerMethodField()
     messages = QuestionMessageSerializer(many=True, read_only=True)
+
+    def get_question_token(self, obj: QuestionThread) -> str:
+        return question_token(
+            attempt_id=obj.attempt_id,
+            form_item_id=obj.form_item_id,
+        )
 
     class Meta:
         model = QuestionThread
         fields = (
             "id",
             "attempt_id",
-            "item_version_id",
+            "question_token",
             "status",
             "messages",
             "created_at",

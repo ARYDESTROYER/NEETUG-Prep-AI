@@ -152,8 +152,15 @@ class QuestionMessageAdmin(admin.ModelAdmin):
 
 @admin.register(OutboxEvent)
 class OutboxEventAdmin(admin.ModelAdmin):
-    list_display = ("topic", "aggregate_id", "available_at", "processed_at", "processing_attempts")
-    list_filter = ("topic", "processed_at")
+    list_display = (
+        "topic",
+        "aggregate_id",
+        "available_at",
+        "processed_at",
+        "dead_lettered_at",
+        "processing_attempts",
+    )
+    list_filter = ("topic", "processed_at", "dead_lettered_at")
     search_fields = ("deduplication_key", "aggregate_id")
     readonly_fields = (
         "topic",
@@ -162,6 +169,10 @@ class OutboxEventAdmin(admin.ModelAdmin):
         "deduplication_key",
         "payload",
         "available_at",
+        "processed_at",
+        "dead_lettered_at",
+        "processing_attempts",
+        "last_error",
         "created_at",
         "updated_at",
     )

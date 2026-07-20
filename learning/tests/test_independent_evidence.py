@@ -28,7 +28,12 @@ pytestmark = pytest.mark.django_db
 
 def test_forecast_uses_only_requested_family_and_independent_evidence():
     requested = create_environment(total_questions=3, subject_count=1, item_count=3)
-    other = create_environment(total_questions=3, subject_count=1, item_count=3)
+    other = create_environment(
+        total_questions=3,
+        subject_count=1,
+        item_count=3,
+        exam_family_code="fmge",
+    )
     learner = Learner.objects.create()
     LearnerConceptState.objects.create(
         learner=learner,

@@ -21,4 +21,6 @@ staticfiles/
 staticfiles/*
 !staticfiles/.gitkeep
 media/
+!question_bank/media/
+!question_bank/media/**
 tmp/

@@ -52,6 +52,7 @@ class TutorRun(UUIDTimeStampedModel):
     model: Any = models.CharField(max_length=128, blank=True)
     prompt_version: Any = models.CharField(max_length=64, default="tutor-v1")
     input_hash: Any = models.CharField(max_length=64)
+    request_fingerprint: Any = models.CharField(max_length=64, blank=True, default="")
     output = models.JSONField(default=dict, blank=True)
     citations = models.JSONField(default=list, blank=True)
     source_ids = models.JSONField(default=list, blank=True)
@@ -65,6 +66,13 @@ class TutorRun(UUIDTimeStampedModel):
         indexes = [
             models.Index(fields=["learner", "created_at"]),
             models.Index(fields=["input_hash", "prompt_version"]),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["request_fingerprint"],
+                condition=models.Q(mode=TutorRunMode.LESSON) & ~models.Q(request_fingerprint=""),
+                name="uniq_tutor_lesson_request_fp",
+            )
         ]
         ordering = ["-created_at"]
 

@@ -4,13 +4,16 @@ import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { SessionGate } from "@/components/app-shell";
+import { ManagedDialog } from "@/components/managed-dialog";
+import { QuestionContext } from "@/components/question-context";
+import { QuestionMedia } from "@/components/question-media";
 import { ErrorState, formatMinutes, LoadingState } from "@/components/ui";
 import { api, ApiError, idempotencyKey } from "@/lib/api";
-import { createSectionClock, fullMockSectionMustWait, sectionRemainingSeconds, type SectionClock } from "@/lib/assessment-timing";
+import { createSectionClock, fullMockSectionMustWait, reflectSavedAnswer, sectionRemainingSeconds, type SectionClock } from "@/lib/assessment-timing";
 import type { Attempt, CurrentItem } from "@/lib/contracts";
 
 type AnswerPayload = {
-  selected_option_id: string | null;
+  selected_option_token: string | null;
   omitted: boolean;
   review_flag: boolean;
   confidence: number | null;
@@ -28,80 +31,6 @@ function isNoCurrentSection(error: unknown) {
   return error instanceof ApiError
     && error.status === 409
     && error.message.toLowerCase().includes("no section is currently available");
-}
-
-function ManagedDialog({
-  children,
-  labelledBy,
-  describedBy,
-  onClose,
-  dismissible = true,
-}: {
-  children: React.ReactNode;
-  labelledBy: string;
-  describedBy: string;
-  onClose: () => void;
-  dismissible?: boolean;
-}) {
-  const dialog = useRef<HTMLDivElement>(null);
-  const onCloseRef = useRef(onClose);
-
-  useEffect(() => {
-    onCloseRef.current = onClose;
-  }, [onClose]);
-
-  useEffect(() => {
-    const previouslyFocused = document.activeElement instanceof HTMLElement
-      ? document.activeElement
-      : null;
-    const node = dialog.current;
-    if (!node) return;
-    const focusable = Array.from(
-      node.querySelectorAll<HTMLElement>(
-        'button:not([disabled]), a[href], input:not([disabled]), [tabindex]:not([tabindex="-1"])',
-      ),
-    );
-    (node.querySelector<HTMLElement>("[data-autofocus]") ?? focusable[0] ?? node).focus();
-
-    const manageFocus = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && dismissible) {
-        event.preventDefault();
-        onCloseRef.current();
-        return;
-      }
-      if (event.key !== "Tab" || focusable.length === 0) return;
-      const first = focusable[0];
-      const last = focusable[focusable.length - 1];
-      if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-    node.addEventListener("keydown", manageFocus);
-    return () => {
-      node.removeEventListener("keydown", manageFocus);
-      previouslyFocused?.focus();
-    };
-  }, [dismissible]);
-
-  return (
-    <div className="modal-backdrop">
-      <div
-        ref={dialog}
-        className="confirm-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={labelledBy}
-        aria-describedby={describedBy}
-        tabIndex={-1}
-      >
-        {children}
-      </div>
-    </div>
-  );
 }
 
 export default function AssessmentPage() {
@@ -125,7 +54,7 @@ export default function AssessmentPage() {
   const pendingAnswer = useRef<PendingAnswer | null>(null);
   const expiredSection = useRef<string | null>(null);
   const modalOpen = sectionDone || confirming !== null;
-  const itemVersionId = item?.item_version_id;
+  const questionToken = item?.question_token;
   const expired = remaining !== null && remaining <= 0;
   const fullMockWaiting = fullMockSectionMustWait(attempt?.mode, remaining);
   const progressPosition = item
@@ -141,17 +70,53 @@ export default function AssessmentPage() {
       : "Assessment · Clarity";
   }, [attempt?.title]);
 
-  const loadCurrent = useCallback(async () => {
-    const current = await api.currentItem(attemptId);
+  const loadCurrent = useCallback(async (targetQuestionToken?: string) => {
+    const current = await api.currentItem(attemptId, targetQuestionToken);
     const clock = createSectionClock(current.server_time, current.section.deadline_at);
     sectionClock.current = clock;
+    pendingAnswer.current = null;
     setItem(current);
     setRemaining(sectionRemainingSeconds(clock));
-    setSelected(current.response.selected_option_id);
+    setSelected(current.response.selected_option_token);
     setConfidence(current.response.confidence);
     setReviewFlag(current.response.review_flag);
     shownAt.current = Date.now();
   }, [attemptId]);
+
+  const hasUnsavedChanges = item !== null && (
+    selected !== item.response.selected_option_token
+    || confidence !== item.response.confidence
+    || reviewFlag !== item.response.review_flag
+  );
+
+  const openQuestion = useCallback(async (targetQuestionToken: string) => {
+    if (!item || busy || expired || targetQuestionToken === item.question_token) return;
+    if (hasUnsavedChanges) {
+      setSavedMessage("Save or reset this question's changes before moving to another question.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setSavedMessage("Opening question…");
+    try {
+      await loadCurrent(targetQuestionToken);
+      setSavedMessage("");
+    } catch (requestError) {
+      setError(requestError);
+      setSavedMessage("");
+    } finally {
+      setBusy(false);
+    }
+  }, [busy, expired, hasUnsavedChanges, item, loadCurrent]);
+
+  const resetChanges = useCallback(() => {
+    if (!item || busy) return;
+    setSelected(item.response.selected_option_token);
+    setConfidence(item.response.confidence);
+    setReviewFlag(item.response.review_flag);
+    pendingAnswer.current = null;
+    setSavedMessage("Unsaved changes reset.");
+  }, [busy, item]);
 
   const initialise = useCallback(async () => {
     setError(null);
@@ -183,7 +148,7 @@ export default function AssessmentPage() {
     return () => window.clearTimeout(timer);
   }, [initialise]);
   useEffect(() => {
-    if (!itemVersionId) return;
+    if (!questionToken) return;
     const update = () => {
       if (sectionClock.current) setRemaining(sectionRemainingSeconds(sectionClock.current));
     };
@@ -195,13 +160,13 @@ export default function AssessmentPage() {
       window.removeEventListener("focus", update);
       document.removeEventListener("visibilitychange", update);
     };
-  }, [itemVersionId]);
+  }, [questionToken]);
 
   useEffect(() => {
-    if (!itemVersionId) return;
+    if (!questionToken) return;
     const frame = window.requestAnimationFrame(() => questionHeading.current?.focus());
     return () => window.cancelAnimationFrame(frame);
-  }, [itemVersionId]);
+  }, [questionToken]);
 
   const saveAnswer = useCallback(async (omit = false) => {
     if (!item || (!selected && !omit) || busy || expired) return;
@@ -211,7 +176,7 @@ export default function AssessmentPage() {
     try {
       const intendedSelection = omit ? null : selected;
       const fingerprint = JSON.stringify([
-        item.item_version_id,
+        item.question_token,
         intendedSelection,
         omit,
         reviewFlag,
@@ -223,7 +188,7 @@ export default function AssessmentPage() {
           fingerprint,
           key: idempotencyKey("answer"),
           payload: {
-            selected_option_id: intendedSelection,
+            selected_option_token: intendedSelection,
             omitted: omit,
             review_flag: reviewFlag,
             confidence,
@@ -233,9 +198,16 @@ export default function AssessmentPage() {
         };
         pendingAnswer.current = pending;
       }
-      await api.answer(attemptId, item.item_version_id, pending.payload, pending.key);
+      await api.answer(attemptId, item.question_token, pending.payload, pending.key);
       pendingAnswer.current = null;
-      const completedInSection = item.answered_count + 1;
+      const savedItem = reflectSavedAnswer(item, {
+        selectedOptionId: intendedSelection,
+        omitted: omit,
+        reviewFlag,
+        confidence,
+      });
+      setItem(savedItem);
+      const completedInSection = savedItem.answered_count;
       setSavedMessage(omit ? "Omission saved." : "Answer saved.");
       if (completedInSection >= item.section_item_count) {
         if (fullMockSectionMustWait(attempt?.mode, remaining)) {
@@ -264,7 +236,7 @@ export default function AssessmentPage() {
       const index = Number(event.key) - 1;
       if (index >= 0 && index < item.options.length) {
         event.preventDefault();
-        setSelected(item.options[index].id);
+        setSelected(item.options[index].token);
       } else if (event.key === "Enter" && selected) {
         event.preventDefault();
         void saveAnswer(false);
@@ -344,7 +316,7 @@ export default function AssessmentPage() {
           <button className="text-button" onClick={() => setConfirming("abandon")} disabled={!attempt || recovering || busy}>Exit test</button>
         </header>
         <main id="main-content" className="exam-main">
-          {error ? <ErrorState error={error} retry={initialise} /> : recovering || !item ? <LoadingState label="Opening the next reviewed question…" /> : (
+          {error ? <ErrorState error={error} retry={initialise} /> : recovering || !item ? <LoadingState label="Opening the next question…" /> : (
             <>
               <div
                 className="question-progress"
@@ -355,14 +327,54 @@ export default function AssessmentPage() {
                 aria-valuenow={progressPosition}
                 aria-valuetext={item.response.state === "UNANSWERED" ? `Question ${progressPosition} of ${item.section_item_count}` : `${item.answered_count} of ${item.section_item_count} answered; reviewing question ${item.section_position}`}
               ><span style={{ width: `${Math.round((progressPosition / item.section_item_count) * 100)}%` }} /></div>
+              <nav className="question-navigator" aria-label={`Questions in ${item.section.name}`}>
+                <div className="question-navigator-heading">
+                  <strong>Section questions</strong>
+                  <span>Open any question before the section locks.</span>
+                </div>
+                <div className="question-navigator-grid">
+                  {item.navigation.map((entry) => {
+                    const stateLabel = entry.state === "ANSWERED"
+                      ? "answered"
+                      : entry.state === "OMITTED"
+                        ? "omitted"
+                        : "unanswered";
+                    return (
+                      <button
+                        type="button"
+                        key={entry.question_token}
+                        className={`question-jump ${stateLabel} ${entry.review_flag ? "flagged" : ""} ${entry.is_current ? "current" : ""}`}
+                        aria-label={`Question ${entry.position}, ${stateLabel}${entry.review_flag ? ", marked for review" : ""}${entry.is_current ? ", current question" : ""}`}
+                        aria-current={entry.is_current ? "step" : undefined}
+                        disabled={busy || expired}
+                        onClick={() => void openQuestion(entry.question_token)}
+                      >
+                        <span>{entry.position}</span>
+                        {entry.review_flag && <span className="flag-mark" aria-hidden="true">•</span>}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="question-navigator-legend" aria-hidden="true">
+                  <span><i className="answered" /> Answered</span>
+                  <span><i className="omitted" /> Omitted</span>
+                  <span><i className="flagged" /> Review</span>
+                </div>
+              </nav>
               <article className="question-panel" aria-busy={busy || expired}>
                 <div className="question-number"><span>Question {item.global_position}</span><span>{item.answered_count} of {item.section_item_count} answered in this section</span></div>
+                <QuestionContext
+                  contentAccess={item.content_access}
+                  rationale={item.why_asked}
+                  source={item.source}
+                />
                 <h1 ref={questionHeading} tabIndex={-1}>{item.stem}</h1>
+                <QuestionMedia media={item.media} />
                 <fieldset className="answer-list" disabled={busy || expired}>
                   <legend className="sr-only">Select the best answer</legend>
                   {item.options.map((option, index) => (
-                    <label key={option.id} className={selected === option.id ? "selected" : ""}>
-                      <input type="radio" name="answer" value={option.id} checked={selected === option.id} onChange={() => setSelected(option.id)} />
+                    <label key={option.token} className={selected === option.token ? "selected" : ""}>
+                      <input type="radio" name="answer" value={option.token} checked={selected === option.token} onChange={() => setSelected(option.token)} />
                       <span className="option-label">{option.display_label}</span>
                       <span>{option.text}</span>
                       <kbd>{index + 1}</kbd>
@@ -372,6 +384,7 @@ export default function AssessmentPage() {
                 <div className="confidence-row" role="group" aria-label="Confidence (optional)"><span>Confidence <small>(optional)</small></span>{[1, 2, 3, 4, 5].map((value) => <button type="button" key={value} className={confidence === value ? "active" : ""} onClick={() => setConfidence(value)} aria-label={`Confidence ${value} of 5`} aria-pressed={confidence === value} disabled={busy || expired}>{value}</button>)}</div>
                 <div className="exam-actions">
                   <label className="check-label"><input type="checkbox" checked={reviewFlag} onChange={(event) => setReviewFlag(event.target.checked)} disabled={busy || expired} /> Mark for review</label>
+                  {hasUnsavedChanges && <button className="text-button" onClick={resetChanges} disabled={busy || expired}>Reset changes</button>}
                   <button className="text-button" onClick={() => void saveAnswer(true)} disabled={busy || expired}>Omit</button>
                   <button className="button button-primary" onClick={() => void saveAnswer(false)} disabled={!selected || busy || expired}>{busy ? "Saving…" : "Save & next"}</button>
                 </div>
@@ -383,11 +396,14 @@ export default function AssessmentPage() {
       </div>
       {sectionDone && (
         <ManagedDialog labelledBy="section-title" describedBy="section-description" onClose={() => { if (!busy) setSectionDone(false); }}>
-          <p className="eyebrow">{fullMockWaiting ? "Responses complete" : "Section complete"}</p>
-          <h2 id="section-title">Your responses are saved.</h2>
-          <p id="section-description">{fullMockWaiting ? `This timed full-mock section stays open for ${formatMinutes(remaining ?? 0)}. Review answers now; Clarity will lock it at the server deadline.` : "Lock this section to continue. You cannot change its answers afterward."}</p>
+          <p className="eyebrow">{fullMockWaiting ? "Official timed-section rule" : "Section complete"}</p>
+          <h2 id="section-title">{fullMockWaiting ? `${item?.section.is_final ? "Submission" : "The next section"} unlocks in ${formatMinutes(remaining ?? 0)}.` : "Your responses are saved."}</h2>
+          <p id="section-description">{fullMockWaiting ? `NEET-PG full mocks use fixed 42-minute sections, so early advance is disabled. Your answers remain editable until this section locks automatically; after that, you cannot return to it.` : "Lock this section to continue. You cannot change its answers afterward."}</p>
           {fullMockWaiting ? (
-            <button data-autofocus className="button button-primary" onClick={() => setSectionDone(false)}>Review this section</button>
+            <div className="button-row">
+              <button data-autofocus className="button button-primary" onClick={() => setSectionDone(false)}>Review this section</button>
+              <button className="button button-quiet" disabled>{item?.section.is_final ? "Submit" : "Next section"} · {formatMinutes(remaining ?? 0)}</button>
+            </div>
           ) : (
             <div className="button-row">
               <button className="button button-primary" onClick={finishSection} disabled={busy}>Lock section & continue</button>

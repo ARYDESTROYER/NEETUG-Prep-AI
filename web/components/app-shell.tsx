@@ -95,7 +95,7 @@ export function AppShell({ children, title, intro }: { children: React.ReactNode
           <nav aria-label="Learner navigation">
             {nav.map(([href, label]) => (
               <Link key={href} href={href} className={pathname === href ? "active" : ""} aria-current={pathname === href ? "page" : undefined} onClick={() => closeMenu()}>
-                <span aria-hidden="true">{label.slice(0, 1)}</span>{label}
+                <span className="nav-initial" aria-hidden="true">{label.slice(0, 1)}</span><span>{label}</span>
               </Link>
             ))}
           </nav>

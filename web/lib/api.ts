@@ -13,6 +13,7 @@ import type {
   MistakeEntry,
   MistakeRetestProvision,
   NextAction,
+  PreparednessProgress,
   Progress,
   ProvisionedAction,
   QuestionMessage,
@@ -20,21 +21,31 @@ import type {
   SessionResponse,
   StudyPlan,
 } from "./contracts";
-import { safeApiErrorMessage } from "./error-safety";
+import {
+  safeApiErrorMessage,
+  safeAssessmentLimitRecovery,
+  type AssessmentLimitRecovery,
+} from "./error-safety";
 
 export class ApiError extends Error {
   public readonly status: number;
   public readonly payload: unknown;
+  public readonly retryAfterSeconds: number | null;
+  public readonly assessmentLimit: AssessmentLimitRecovery | null;
 
   constructor(
     message: string,
     status: number,
     payload: unknown,
+    retryAfterSeconds: number | null = null,
+    assessmentLimit: AssessmentLimitRecovery | null = null,
   ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.payload = payload;
+    this.retryAfterSeconds = retryAfterSeconds;
+    this.assessmentLimit = assessmentLimit;
   }
 
   get isOffline() {
@@ -43,6 +54,14 @@ export class ApiError extends Error {
 
   get isContentUnavailable() {
     return this.status === 400 && this.message.toLowerCase().includes("fresh operational items");
+  }
+
+  get isDailyAssessmentLimit() {
+    return this.assessmentLimit?.code === "assessment_daily_limit";
+  }
+
+  get isDailyFullMockLimit() {
+    return this.assessmentLimit?.code === "full_mock_daily_limit";
   }
 }
 
@@ -83,7 +102,19 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   }
   if (!response.ok) {
     const fallback = `Request failed (${response.status}).`;
-    throw new ApiError(isJson ? safeApiErrorMessage(payload, fallback) : fallback, response.status, null);
+    const retryAfterHeader = response.headers.get("retry-after");
+    const parsedRetryAfter = retryAfterHeader === null ? Number.NaN : Number(retryAfterHeader);
+    const assessmentLimit = isJson ? safeAssessmentLimitRecovery(payload) : null;
+    const retryAfterSeconds = Number.isFinite(parsedRetryAfter) && parsedRetryAfter > 0
+      ? Math.ceil(parsedRetryAfter)
+      : assessmentLimit?.retryAfterSeconds ?? null;
+    throw new ApiError(
+      isJson ? safeApiErrorMessage(payload, fallback) : fallback,
+      response.status,
+      isJson ? payload : null,
+      retryAfterSeconds,
+      assessmentLimit,
+    );
   }
   if (response.status === 204) return undefined as T;
   if (!isJson || payload === null) throw new ApiError("The server returned an unexpected response.", 502, null);
@@ -139,25 +170,38 @@ export const api = {
 
   nextAction: () => request<NextAction>("me/next-action/"),
   provisionNext: () => request<ProvisionedAction>("me/next-action/provision/", { method: "POST", body: {} }),
-  skipNext: (reason: string) =>
-    request<{ skipped: string; next: ProvisionedAction["activity"] | null }>("me/next-action/skip/", {
+  skipNext: (reason: string, requestKey = idempotencyKey("skip-next")) =>
+    request<{
+      skipped: string;
+      next: ProvisionedAction["activity"] | null;
+      next_scheduled: ProvisionedAction["activity"] | null;
+      plan_complete: boolean;
+    }>("me/next-action/skip/", {
       method: "POST",
-      body: { reason },
+      body: { reason, idempotency_key: requestKey },
+      idempotencyKey: requestKey,
     }),
   plan: () => request<StudyPlan>("me/plan/"),
   weaknesses: () => request<ConceptState[]>("me/weaknesses/"),
   forecast: () => request<Forecast>("me/forecast/"),
-  progress: () => request<Progress>("me/progress/"),
+  preparedness: (signal?: AbortSignal) =>
+    request<PreparednessProgress>("me/preparedness/", { signal }),
+  progress: (signal?: AbortSignal) => request<Progress>("me/progress/", { signal }),
   mistakes: () => request<MistakeEntry[]>("me/mistake-notebook/"),
   provisionMistakeRetest: (mistakeId: string) =>
     request<MistakeRetestProvision>(`me/mistake-notebook/${mistakeId}/retest/`, {
       method: "POST",
       body: {},
     }),
-  activityEvent: (activityId: string, event_type: "STARTED" | "COMPLETED") =>
+  activityEvent: (
+    activityId: string,
+    event_type: "STARTED" | "COMPLETED",
+    requestKey = idempotencyKey("activity-event"),
+  ) =>
     request<ProvisionedAction["activity"]>(`me/plan/activities/${activityId}/events/`, {
       method: "POST",
-      body: { event_type },
+      body: { event_type, idempotency_key: requestKey },
+      idempotencyKey: requestKey,
     }),
   adaptLesson: (activityId: string) =>
     request<AdaptedLesson>(`tutor/plan-activities/${activityId}/adapt-lesson/`, {
@@ -167,13 +211,17 @@ export const api = {
 
   startAttempt: (attemptId: string) =>
     request<Attempt>(`assessments/${attemptId}/start/`, { method: "POST", body: {} }),
-  currentItem: (attemptId: string) =>
-    request<CurrentItem>(`assessments/${attemptId}/current-item/`),
+  currentItem: (attemptId: string, questionToken?: string) =>
+    request<CurrentItem>(
+      `assessments/${attemptId}/current-item/${
+        questionToken ? `?question_token=${encodeURIComponent(questionToken)}` : ""
+      }`,
+    ),
   answer: (
     attemptId: string,
-    itemVersionId: string,
+    questionToken: string,
     body: {
-      selected_option_id?: string | null;
+      selected_option_token?: string | null;
       omitted?: boolean;
       review_flag?: boolean;
       confidence?: number | null;
@@ -183,7 +231,7 @@ export const api = {
     requestKey: string,
   ) =>
     request<{ id: string; response_state: string }>(
-      `assessments/${attemptId}/responses/${itemVersionId}/`,
+      `assessments/${attemptId}/responses/${questionToken}/`,
       {
         method: "PUT",
         body: { ...body, idempotency_key: requestKey },
@@ -200,15 +248,18 @@ export const api = {
     request<Attempt>(`assessments/${attemptId}/abandon/`, { method: "POST", body: {} }),
   result: (attemptId: string) => request<AttemptResult>(`assessments/${attemptId}/result/`),
   review: (attemptId: string) => request<AssessmentReview>(`assessments/${attemptId}/review/`),
-  createFullMock: (examCycleId: string, requestKey: string) =>
+  createFullMock: (examCycleId: string, requestKey: string, replaceAttemptId?: string) =>
     request<Attempt | InFlightAttempt>("assessments/full-mock/", {
       method: "POST",
       idempotencyKey: requestKey,
-      body: { exam_cycle_id: examCycleId },
+      body: {
+        exam_cycle_id: examCycleId,
+        ...(replaceAttemptId ? { replace_attempt_id: replaceAttemptId } : {}),
+      },
     }),
   inFlight: () => request<InFlightAttempt>("assessments/in-flight/"),
-  openThread: (attemptId: string, itemVersionId: string) =>
-    request<QuestionThread>(`assessments/${attemptId}/items/${itemVersionId}/thread/`, {
+  openThread: (attemptId: string, questionToken: string) =>
+    request<QuestionThread>(`assessments/${attemptId}/items/${questionToken}/thread/`, {
       method: "POST",
       body: {},
     }),

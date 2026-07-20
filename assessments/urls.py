@@ -10,6 +10,7 @@ from assessments.views import (
     AssessmentStartView,
     CurrentItemView,
     FullMockCreateView,
+    ItemMediaView,
     ItemReportView,
     QuestionMessageView,
     QuestionThreadView,
@@ -47,9 +48,14 @@ urlpatterns = [
         name="current-item",
     ),
     path(
-        "assessments/<uuid:attempt_id>/responses/<uuid:item_version_id>/",
+        "assessments/<uuid:attempt_id>/responses/<str:question_token>/",
         ResponseUpdateView.as_view(),
         name="response-update",
+    ),
+    path(
+        "assessments/<uuid:attempt_id>/items/<str:question_token>/media/<path:asset_key>/",
+        ItemMediaView.as_view(),
+        name="item-media",
     ),
     path(
         "assessments/<uuid:attempt_id>/sections/<uuid:section_id>/complete/",
@@ -72,12 +78,12 @@ urlpatterns = [
         name="assessment-review",
     ),
     path(
-        "assessments/<uuid:attempt_id>/items/<uuid:item_version_id>/report/",
+        "assessments/<uuid:attempt_id>/items/<str:question_token>/report/",
         ItemReportView.as_view(),
         name="item-report",
     ),
     path(
-        "assessments/<uuid:attempt_id>/items/<uuid:item_version_id>/thread/",
+        "assessments/<uuid:attempt_id>/items/<str:question_token>/thread/",
         QuestionThreadView.as_view(),
         name="question-thread",
     ),

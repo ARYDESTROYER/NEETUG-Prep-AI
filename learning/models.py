@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import uuid
 from typing import TYPE_CHECKING
 
 from django.core.validators import MaxValueValidator, MinValueValidator
@@ -221,14 +222,60 @@ class PlanActivity(UUIDTimeStampedModel):
         ordering = ["sequence"]
 
 
+def generate_plan_activity_event_idempotency_key() -> str:
+    return f"server:{uuid.uuid4().hex}"
+
+
 class PlanActivityEvent(UUIDTimeStampedModel):
     activity = models.ForeignKey(PlanActivity, on_delete=models.CASCADE, related_name="events")
     event_type = models.CharField(max_length=32)
+    idempotency_key = models.CharField(
+        max_length=64,
+        default=generate_plan_activity_event_idempotency_key,
+        editable=False,
+    )
     payload = models.JSONField(default=dict, blank=True)
     occurred_at = models.DateTimeField()
 
     class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["activity", "idempotency_key"],
+                name="uniq_activity_event_idempotency",
+            )
+        ]
         ordering = ["occurred_at", "created_at"]
+
+
+class NextActionSkipRequest(UUIDTimeStampedModel):
+    """Durable record of one learner-requested next-action skip.
+
+    The learner-scoped key prevents a retry from skipping whatever activity happens
+    to be next after the original request has already committed.
+    """
+
+    learner = models.ForeignKey(
+        "accounts.Learner",
+        on_delete=models.CASCADE,
+        related_name="next_action_skip_requests",
+    )
+    activity = models.ForeignKey(
+        PlanActivity,
+        on_delete=models.CASCADE,
+        related_name="skip_requests",
+    )
+    idempotency_key = models.CharField(max_length=64)
+    request_fingerprint = models.CharField(max_length=64, editable=False)
+    response_snapshot = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["learner", "idempotency_key"],
+                name="uniq_learner_next_skip_key",
+            )
+        ]
+        ordering = ["created_at"]
 
 
 class StagnationAction(models.TextChoices):
@@ -334,8 +381,16 @@ class ForecastSnapshot(UUIDTimeStampedModel):
     )
     evidence_count = models.PositiveIntegerField(default=0)
     out_of_distribution = models.BooleanField(default=False)
+    calibration = models.JSONField(
+        default=dict,
+        blank=True,
+        help_text=(
+            "Eligibility, sample-size, recent-weighted estimate, and uncertainty metadata "
+            "from completed 180-question full mocks."
+        ),
+    )
     confidence_note = models.TextField()
-    model_version = models.CharField(max_length=64, default="forecast-gated-v1")
+    model_version = models.CharField(max_length=64, default="forecast-full-mock-v2")
     as_of = models.DateTimeField()
 
     class Meta:

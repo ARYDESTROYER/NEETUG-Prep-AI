@@ -80,9 +80,9 @@ jobs:
       - run: uv sync --frozen --all-groups
       - run: uv run ruff check .
       - run: uv run ruff format --check .
-      - run: uv run mypy accounts assessments common curriculum learning question_bank tutor config
+      - run: uv run mypy accounts assessments common curriculum learning question_bank tutor config ops
       - run: uv run pytest -n auto --cov --cov-report=term-missing --cov-report=xml
-      - run: uv run bandit -q -c pyproject.toml -r accounts assessments common curriculum learning question_bank tutor
+      - run: uv run bandit -q -c pyproject.toml -r accounts assessments common curriculum learning question_bank tutor ops
       - run: uv run python manage.py makemigrations --check --dry-run
       - run: uv run python manage.py spectacular --file /tmp/neetpg-schema.yaml --validate
       - run: uv export --quiet --frozen --no-dev --no-emit-project --format requirements-txt --output-file /tmp/requirements.txt
@@ -91,6 +91,7 @@ jobs:
         env:
           DJANGO_DEBUG: "false"
           DJANGO_SECRET_KEY: ci-only-B7q4Vx9L2m8R5s1K6z3N0p7T4w8F2h9C5d1J6y3Q0-secret-not-for-production
+          GATEWAY_CLIENT_IDENTITY_SECRET: ci-only-independent-gateway-signing-secret-L8w2R7m4Q9x1
           DJANGO_SECURE_SSL_REDIRECT: "true"
           DJANGO_ALLOWED_HOSTS: api.example.test
           CACHE_URL: redis://cache.example.test:6379/2

@@ -143,6 +143,8 @@ If the user signs into an already-existing account, run a recorded, idempotent m
 6. revoke the old anonymous token;
 7. record an auditable merge operation.
 
+The current conservative implementation completes this transition only when the existing account has no non-default profile or consent state and no learner-owned records beyond sessions. It then preserves the guest learner UUID and all of its evidence, retires the empty destination, rotates tokens, and writes a content-free append-only audit record. When both learner records contain history it returns a conflict without identity or evidence mutation; the broader two-history reconciliation described above still requires explicit deduplication and derived-state recomputation.
+
 [Supabase Auth anonymous users](https://supabase.com/docs/guides/auth/auth-anonymous) directly support later identity linking, but they require CAPTCHA/rate limiting and scheduled cleanup; automatic anonymous-user cleanup is not provided. Keep the provider subject separate from the product's own learner UUID so authentication can be replaced without rewriting educational history.
 
 ### Minimal learner-facing contract
@@ -208,6 +210,14 @@ The real onboarding lasts several sessions:
 4. Fresh remediation checks test whether teaching transferred.
 5. A fixed, blueprint-controlled checkpoint provides comparable evidence.
 6. A full mock eventually anchors exam readiness and pacing.
+
+The implemented full-scale baseline policy therefore treats “Pathfinder” as a staged
+sequence rather than the first eight-item form alone. Before the broad baseline is marked
+established, it requires at least 60 valid unassisted answers, at least two completed
+assessments, and sampling across all 19 current subjects. “Sampled” means only that evidence
+exists; it is not a mastery label. Exact concept personalization retains the stricter repeated-
+evidence gate, and a repeated exposure to the same item version is kept for history/pacing but
+cannot add mastery evidence.
 
 ## 5. Curriculum ontology, weightage, and question style
 
@@ -702,13 +712,14 @@ Derived state stores the last consumed event offset. Replaying events must repro
 - `POST /v1/assessments/full-mock` with resumable in-flight conflict metadata
 - `POST /v1/assessments/{id}/start`
 - `GET /v1/assessments/{id}/current-item`
-- `PUT /v1/assessments/{id}/responses/{item_version_id}` with idempotency key
+- `PUT /v1/assessments/{id}/responses/{question_token}` with the attempt-scoped
+  question and option tokens returned by delivery, plus an idempotency key
 - `POST /v1/assessments/{id}/sections/{section_id}/complete`
 - `POST /v1/assessments/{id}/complete`
 - `GET /v1/assessments/{id}/result`
 - `GET /v1/assessments/{id}/review`
-- `POST /v1/assessments/{id}/items/{item_version_id}/report`
-- `POST /v1/assessments/{id}/items/{item_version_id}/thread`
+- `POST /v1/assessments/{id}/items/{question_token}/report`
+- `POST /v1/assessments/{id}/items/{question_token}/thread`
 - `POST /v1/question-threads/{thread_id}/messages`
 - `GET /v1/tutor/question-threads`
 - `GET /v1/tutor/question-threads/{thread_id}`

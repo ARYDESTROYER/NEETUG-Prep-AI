@@ -8,8 +8,13 @@ from django.db import transaction
 from django.utils import timezone
 
 from accounts.consent import ai_consent_matches_snapshot
+from assessments.exceptions import (
+    ASSESSMENT_REVIEW_UNAVAILABLE_MESSAGE,
+    AssessmentReviewUnavailable,
+)
 from assessments.models import Attempt, OutboxEvent, QuestionMessage, QuestionThread
-from tutor.models import TutorRun
+from assessments.outbox import record_outbox_failure
+from tutor.models import TutorRun, TutorRunStatus
 from tutor.services import answer_question
 
 
@@ -26,6 +31,90 @@ def _event_matches_consent_snapshot(event: OutboxEvent, message: QuestionMessage
     )
 
 
+def _terminalize_withdrawn_question(*, event_id, message_id) -> None:
+    """Stop a withdrawn question permanently without retaining generated content."""
+
+    now = timezone.now()
+    with transaction.atomic():
+        event = OutboxEvent.objects.select_for_update().get(pk=event_id)
+        message = (
+            QuestionMessage.objects.select_for_update().select_related("thread").get(pk=message_id)
+        )
+        TutorRun.objects.filter(source_message_id=message_id).update(
+            status=TutorRunStatus.FAILED,
+            output={},
+            citations=[],
+            source_ids=[],
+            requires_editorial_review=False,
+            error_code="content_unavailable",
+            input_tokens=None,
+            output_tokens=None,
+            updated_at=now,
+        )
+        QuestionMessage.objects.filter(
+            reply_to_id=message_id,
+            role=QuestionMessage.Role.ASSISTANT,
+        ).update(
+            content=ASSESSMENT_REVIEW_UNAVAILABLE_MESSAGE,
+            status=QuestionMessage.Status.FAILED,
+            citations=[],
+            model_metadata={"status": "FAILED", "error_code": "content_unavailable"},
+            updated_at=now,
+        )
+        message.status = QuestionMessage.Status.FAILED
+        message.save(update_fields=("status", "updated_at"))
+        QuestionThread.objects.filter(pk=message.thread_id).update(
+            status=QuestionThread.Status.CLOSED,
+            updated_at=now,
+        )
+        event.processed_at = now
+        event.available_at = now
+        event.last_error = "assessment_review_unavailable"
+        event.save(
+            update_fields=(
+                "processed_at",
+                "available_at",
+                "last_error",
+                "updated_at",
+            )
+        )
+
+
+def _terminalize_dead_lettered_question(*, message_id) -> None:
+    """Expose retry exhaustion to the learner without leaking worker diagnostics."""
+
+    now = timezone.now()
+    with transaction.atomic():
+        message = QuestionMessage.objects.select_for_update().filter(pk=message_id).first()
+        if message is None:
+            return
+        if QuestionMessage.objects.filter(
+            reply_to=message,
+            role=QuestionMessage.Role.ASSISTANT,
+        ).exists():
+            return
+        TutorRun.objects.filter(
+            source_message=message,
+            status=TutorRunStatus.PENDING,
+        ).update(
+            status=TutorRunStatus.FAILED,
+            output={},
+            citations=[],
+            source_ids=[],
+            requires_editorial_review=False,
+            error_code="outbox_retry_exhausted",
+            input_tokens=None,
+            output_tokens=None,
+            updated_at=now,
+        )
+        message.status = QuestionMessage.Status.FAILED
+        message.model_metadata = {
+            "status": "FAILED",
+            "error_code": "reply_unavailable",
+        }
+        message.save(update_fields=("status", "model_metadata", "updated_at"))
+
+
 @shared_task
 def process_tutor_outbox(batch_size: int = 25) -> dict[str, int]:
     """Answer queued post-assessment question messages without blocking exam APIs."""
@@ -35,6 +124,7 @@ def process_tutor_outbox(batch_size: int = 25) -> dict[str, int]:
         OutboxEvent.objects.filter(
             topic="assessment.question_message.created",
             processed_at__isnull=True,
+            dead_lettered_at__isnull=True,
             available_at__lte=timezone.now(),
         )
         .order_by("available_at", "created_at")
@@ -43,10 +133,15 @@ def process_tutor_outbox(batch_size: int = 25) -> dict[str, int]:
     processed = 0
     failed = 0
     for event_id in event_ids:
+        message_id = None
         try:
             with transaction.atomic():
                 event = OutboxEvent.objects.select_for_update().get(pk=event_id)
-                if event.processed_at is not None or event.available_at > timezone.now():
+                if (
+                    event.processed_at is not None
+                    or event.dead_lettered_at is not None
+                    or event.available_at > timezone.now()
+                ):
                     continue
                 event.processing_attempts += 1
                 event.available_at = timezone.now() + timedelta(minutes=5)
@@ -88,20 +183,20 @@ def process_tutor_outbox(batch_size: int = 25) -> dict[str, int]:
                 updated_at=timezone.now(),
             )
             processed += 1
+        except AssessmentReviewUnavailable:
+            if message_id is None:
+                raise
+            _terminalize_withdrawn_question(event_id=event_id, message_id=message_id)
+            processed += 1
         except Exception as exc:
             failed += 1
-            current_attempts = (
-                OutboxEvent.objects.filter(pk=event_id)
-                .values_list("processing_attempts", flat=True)
-                .first()
-                or 0
+            dead_lettered = record_outbox_failure(
+                event_id,
+                exc,
+                attempt_was_committed=True,
             )
-            delay_minutes = min(60, 2 ** min(current_attempts, 5))
-            OutboxEvent.objects.filter(pk=event_id).update(
-                last_error=f"{type(exc).__name__}: {exc}"[:2000],
-                available_at=timezone.now() + timedelta(minutes=delay_minutes),
-                updated_at=timezone.now(),
-            )
+            if dead_lettered and message_id is not None:
+                _terminalize_dead_lettered_question(message_id=message_id)
     return {"seen": len(event_ids), "processed": processed, "failed": failed}
 
 

@@ -5,6 +5,7 @@ from rest_framework.test import APIClient
 
 from accounts.models import Learner, LearnerSession
 from assessments.models import Attempt, OutboxEvent
+from assessments.opaque_tokens import option_token, resolve_question_token
 from assessments.tests.helpers import create_environment
 from learning.models import (
     ActivityStatus,
@@ -15,7 +16,6 @@ from learning.models import (
     StudyPlanStatus,
 )
 from learning.tasks import process_assessment_outbox
-from question_bank.models import ItemVersion
 from tutor.models import TutorRun, TutorRunStatus
 from tutor.tasks import process_tutor_outbox
 
@@ -28,6 +28,7 @@ def test_guest_pathfinder_learning_claim_and_full_mock_recovery_journey(settings
     settings.AI_TUTOR_ENABLED = True
     settings.OPENAI_API_KEY = "test-key-that-must-not-be-used-without-consent"
     settings.AI_CONSENT_VERSION = "acceptance-v1"
+    settings.ASSESSMENT_CREATION_COOLDOWN_SECONDS = 0
     environment = create_environment(
         total_questions=8,
         section_counts=[8],
@@ -80,16 +81,26 @@ def test_guest_pathfinder_learning_claim_and_full_mock_recovery_journey(settings
     assert len(current.data["options"]) == 4
     assert "is_correct" not in str(current.data)
 
-    item_version = ItemVersion.objects.get(pk=current.data["item_version_id"])
+    attempt = Attempt.objects.get(pk=pathfinder_id)
+    form_item = resolve_question_token(
+        attempt=attempt,
+        token=current.data["question_token"],
+    )
+    item_version = form_item.item_version
     wrong_option = item_version.options.filter(is_correct=False).order_by("position").first()
     assert wrong_option is not None
+    wrong_option_token = option_token(
+        attempt_id=attempt.pk,
+        form_item_id=form_item.pk,
+        option_id=wrong_option.pk,
+    )
     answered = client.put(
         reverse(
             "assessments:response-update",
-            args=[pathfinder_id, current.data["item_version_id"]],
+            args=[pathfinder_id, current.data["question_token"]],
         ),
         {
-            "selected_option_id": str(wrong_option.pk),
+            "selected_option_token": wrong_option_token,
             "confidence": 5,
             "latency_ms": 8_000,
             "idempotency_key": "acceptance-pathfinder-answer-1",
@@ -117,16 +128,24 @@ def test_guest_pathfinder_learning_claim_and_full_mock_recovery_journey(settings
     assert review.status_code == status.HTTP_200_OK
     assert len(review.data["items"]) == 8
     reviewed_wrong = next(
-        row for row in review.data["items"] if str(row["item_version_id"]) == str(item_version.pk)
+        row
+        for row in review.data["items"]
+        if row["question_token"] == current.data["question_token"]
     )
     assert reviewed_wrong["outcome"] == "INCORRECT"
-    assert reviewed_wrong["correct_option_id"]
+    assert reviewed_wrong["correct_option_token"]
     assert reviewed_wrong["explanation"]
 
     assert LearningEvidence.objects.filter(learner=learner).count() == 8
     assert MistakeEntry.objects.filter(learner=learner).count() == 1
     active_plan = StudyPlan.objects.get(learner=learner, status=StudyPlanStatus.ACTIVE)
-    assert active_plan.activities.filter(activity_type="LESSON").exists()
+    assert active_plan.weakness_snapshot == []
+    assert not active_plan.activities.filter(activity_type="PATHFINDER").exists()
+    calibration = active_plan.activities.get(activity_type="MIXED_TEST")
+    assert calibration.metadata["calibration_only"] is True
+    assert not active_plan.activities.filter(
+        activity_type__in={"LESSON", "GUIDED_PRACTICE", "TARGETED_TEST"}
+    ).exists()
     assert ForecastSnapshot.objects.filter(
         learner=learner, exam_cycle=environment.exam_cycle
     ).exists()
@@ -141,13 +160,13 @@ def test_guest_pathfinder_learning_claim_and_full_mock_recovery_journey(settings
     assert progress.data["evidence"]["completed_tests"] == 1
     assert progress.data["evidence"]["concept_count_measured"] == 1
     tailored_next = client.get(reverse("next-action")).data["next"]
-    assert tailored_next["activity_type"] in {"LESSON", "GUIDED_PRACTICE"}
-    assert tailored_next["concept"]
+    assert tailored_next["activity_type"] == "MIXED_TEST"
+    assert tailored_next["concept"] is None
 
     thread = client.post(
         reverse(
             "assessments:question-thread",
-            args=[pathfinder_id, item_version.pk],
+            args=[pathfinder_id, current.data["question_token"]],
         ),
         {},
         format="json",

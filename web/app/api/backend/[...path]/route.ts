@@ -1,6 +1,13 @@
-import { safeApiErrorMessage } from "@/lib/error-safety";
+import { safeApiErrorMessage, safeAssessmentLimitRecovery } from "@/lib/error-safety";
+import {
+  GatewayIdentityConfigurationError,
+  GATEWAY_CLIENT_COOKIE,
+  GATEWAY_CLIENT_HEADER,
+  gatewayClientIdentity,
+} from "@/lib/gateway-client-identity";
 
 const SESSION_COOKIE = "neetpg_session";
+const MAX_PROXY_BODY_BYTES = 1024 * 1024;
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const TOKEN_ISSUING_PATHS = new Set([
   "auth/anonymous/",
@@ -17,10 +24,14 @@ const TOKEN_CLEARING_PATHS = new Set(["auth/logout/", "auth/me/delete/"]);
 
 type RouteContext = { params: Promise<{ path: string[] }> };
 
-function jsonError(detail: string, status: number) {
+function jsonError(detail: string, status: number, headers?: HeadersInit) {
+  const responseHeaders = new Headers(headers);
+  responseHeaders.set("Cache-Control", "no-store");
+  responseHeaders.set("Content-Type", "application/json");
+  responseHeaders.set("Vary", "Cookie");
   return Response.json(
     { detail },
-    { status, headers: { "Cache-Control": "no-store", Vary: "Cookie" } },
+    { status, headers: responseHeaders },
   );
 }
 
@@ -73,6 +84,39 @@ function safePath(parts: string[]) {
   return `${parts.map(encodeURIComponent).join("/")}/`;
 }
 
+async function boundedRequestBody(request: Request) {
+  if (["GET", "HEAD"].includes(request.method) || request.body === null) {
+    return { tooLarge: false as const, body: undefined };
+  }
+  const declaredLength = request.headers.get("content-length");
+  if (declaredLength && /^\d{1,12}$/.test(declaredLength)) {
+    if (Number(declaredLength) > MAX_PROXY_BODY_BYTES) {
+      return { tooLarge: true as const, body: undefined };
+    }
+  }
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_PROXY_BODY_BYTES) {
+      await reader.cancel("Request body exceeds the gateway limit.").catch(() => undefined);
+      return { tooLarge: true as const, body: undefined };
+    }
+    chunks.push(value);
+  }
+  const body = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { tooLarge: false as const, body };
+}
+
 async function proxy(request: Request, context: RouteContext) {
   const requestUrl = new URL(request.url);
   const secureCookie = requestUrl.protocol === "https:";
@@ -110,6 +154,28 @@ async function proxy(request: Request, context: RouteContext) {
   if (idempotencyKey) headers.set("Idempotency-Key", idempotencyKey);
   const token = readCookie(request, SESSION_COOKIE);
   if (token) headers.set("Authorization", `Bearer ${token}`);
+  let clientIdentity: ReturnType<typeof gatewayClientIdentity>;
+  try {
+    clientIdentity = gatewayClientIdentity(
+      readCookie(request, GATEWAY_CLIENT_COOKIE),
+      secureCookie,
+    );
+  } catch (error) {
+    if (error instanceof GatewayIdentityConfigurationError) {
+      return jsonError("The learning gateway is not fully configured.", 503);
+    }
+    throw error;
+  }
+  if (clientIdentity.headerValue) {
+    headers.set(GATEWAY_CLIENT_HEADER, clientIdentity.headerValue);
+  }
+  const responseHeaders = new Headers({ "Cache-Control": "no-store", Vary: "Cookie" });
+  if (clientIdentity.setCookie) responseHeaders.append("Set-Cookie", clientIdentity.setCookie);
+
+  const requestBody = await boundedRequestBody(request);
+  if (requestBody.tooLarge) {
+    return jsonError("The request body is too large.", 413, responseHeaders);
+  }
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 20_000);
@@ -117,15 +183,14 @@ async function proxy(request: Request, context: RouteContext) {
     const upstream = await fetch(target, {
       method: request.method,
       headers,
-      body: ["GET", "HEAD"].includes(request.method) ? undefined : await request.arrayBuffer(),
+      body: requestBody.body,
       redirect: "manual",
       signal: controller.signal,
     });
-    const responseHeaders = new Headers({ "Cache-Control": "no-store", Vary: "Cookie" });
     const upstreamType = upstream.headers.get("content-type") ?? "";
     if (upstreamType) responseHeaders.set("Content-Type", upstreamType);
     const retryAfter = upstream.headers.get("retry-after");
-    if (retryAfter && /^\d{1,3}$/.test(retryAfter)) {
+    if (retryAfter && /^\d{1,5}$/.test(retryAfter) && Number(retryAfter) <= 86_400) {
       responseHeaders.set("Retry-After", retryAfter);
     }
 
@@ -146,13 +211,29 @@ async function proxy(request: Request, context: RouteContext) {
       }
       if (payload !== undefined) {
         if (!upstream.ok) {
+          const assessmentLimit = safeAssessmentLimitRecovery(payload);
           responseHeaders.set("Content-Type", "application/json");
           body = JSON.stringify({
             detail: safeApiErrorMessage(payload, `Request failed (${upstream.status}).`),
+            ...(assessmentLimit ? {
+              assessment_limit: {
+                code: assessmentLimit.code,
+                retry_after_seconds: assessmentLimit.retryAfterSeconds,
+                retry_at: assessmentLimit.retryAt,
+                limit: assessmentLimit.limit,
+                attempts_used: assessmentLimit.attemptsUsed,
+                latest_completed_attempt_id: assessmentLimit.latestCompletedAttemptId,
+              },
+            } : {}),
           });
         } else if (TOKEN_ISSUING_PATHS.has(path)) {
           if (!validAuthenticationPayload(payload)) {
-            return jsonError("The learning service returned an invalid authentication response.", 502);
+            responseHeaders.append("Set-Cookie", sessionCookie("", secureCookie, true));
+            return jsonError(
+              "The learning service returned an invalid authentication response.",
+              502,
+              responseHeaders,
+            );
           }
           body = JSON.stringify(redactTokenFields(payload));
           responseHeaders.append("Set-Cookie", sessionCookie(payload.token, secureCookie));
@@ -174,9 +255,13 @@ async function proxy(request: Request, context: RouteContext) {
     return new Response(body, { status: upstream.status, headers: responseHeaders });
   } catch (error) {
     if (error instanceof Error && error.name === "AbortError") {
-      return jsonError("The learning service timed out. Your answer was not assumed saved.", 504);
+      return jsonError(
+        "The learning service timed out. Your answer was not assumed saved.",
+        504,
+        responseHeaders,
+      );
     }
-    return jsonError("The learning service is temporarily unreachable.", 502);
+    return jsonError("The learning service is temporarily unreachable.", 502, responseHeaders);
   } finally {
     clearTimeout(timeout);
   }

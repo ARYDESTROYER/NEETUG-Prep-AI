@@ -34,7 +34,7 @@ class Learner(UUIDTimeStampedModel):
     target_score: Any = models.PositiveSmallIntegerField(
         blank=True,
         null=True,
-        validators=[MinValueValidator(0), MaxValueValidator(720)],
+        validators=[MinValueValidator(1), MaxValueValidator(720)],
     )
     onboarding_metadata = models.JSONField(default=dict, blank=True)
     ai_tutor_consent_at: Any = models.DateTimeField(blank=True, null=True)
@@ -185,3 +185,75 @@ class LearnerSession(UUIDTimeStampedModel):
     @property
     def is_valid(self) -> bool:
         return self.revoked_at is None and not self.is_expired() and self.learner.is_active
+
+
+class LearnerIdentityTransitionQuerySet(models.QuerySet):
+    """Keep identity-continuation audit records append-only."""
+
+    def update(self, **kwargs: Any) -> int:
+        raise ValidationError("Learner identity transition records are append-only.")
+
+    def bulk_update(
+        self,
+        objs: Any,
+        fields: Any,
+        batch_size: int | None = None,
+    ) -> int:
+        raise ValidationError("Learner identity transition records are append-only.")
+
+    def delete(self) -> tuple[int, dict[str, int]]:
+        raise ValidationError("Learner identity transition records are append-only.")
+
+
+LearnerIdentityTransitionManager: Any = models.Manager.from_queryset(
+    LearnerIdentityTransitionQuerySet
+)
+
+
+class LearnerIdentityTransition(UUIDTimeStampedModel):
+    """Content-free audit evidence for a guest-to-account identity transition.
+
+    The snapshots deliberately contain no email, credential, question content, or
+    learner-authored text. They survive later learner deletion as de-identified
+    operational evidence that the identity boundary changed.
+    """
+
+    class Kind(models.TextChoices):
+        CLAIM_NEW_ACCOUNT = "CLAIM_NEW_ACCOUNT", "Claim new account"
+        REGISTER_NEW_ACCOUNT = "REGISTER_NEW_ACCOUNT", "Register new account"
+        CONTINUE_EXISTING_ACCOUNT = (
+            "CONTINUE_EXISTING_ACCOUNT",
+            "Continue into existing account",
+        )
+
+    kind: Any = models.CharField(max_length=32, choices=Kind.choices)
+    canonical_learner_id_snapshot: Any = models.UUIDField()
+    retired_learner_id_snapshot: Any = models.UUIDField(null=True, blank=True)
+    request_session_id_snapshot: Any = models.UUIDField(unique=True)
+
+    objects: Any = LearnerIdentityTransitionManager()
+
+    class Meta:
+        base_manager_name = "objects"
+        default_manager_name = "objects"
+        ordering = ("created_at",)
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(
+                    kind__in=(
+                        "CLAIM_NEW_ACCOUNT",
+                        "REGISTER_NEW_ACCOUNT",
+                        "CONTINUE_EXISTING_ACCOUNT",
+                    )
+                ),
+                name="acct_identity_transition_kind_valid",
+            )
+        ]
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        if self.pk and type(self).objects.filter(pk=self.pk).exists():
+            raise ValidationError("Learner identity transition records are append-only.")
+        super().save(*args, **kwargs)
+
+    def delete(self, *args: Any, **kwargs: Any) -> tuple[int, dict[str, int]]:
+        raise ValidationError("Learner identity transition records are append-only.")

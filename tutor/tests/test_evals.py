@@ -4,6 +4,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from django.core.management.base import CommandError
 
 from tutor.evals.runner import (
     LiveTutorEvalNotEnabled,
@@ -11,6 +12,7 @@ from tutor.evals.runner import (
     prepare_eval_input,
     run_tutor_eval_suite,
 )
+from tutor.management.commands import run_tutor_evals as eval_command
 from tutor.schemas import CitationSchema, TutorAnswerSchema
 
 
@@ -90,7 +92,7 @@ class FixtureAwareResponses:
     def parse(self, **kwargs):
         self.calls.append(kwargs)
         payload = json.loads(kwargs["input"])
-        item_id = payload["item_version_id"]
+        item_id = payload["question_token"]
         source_id = payload["sources"][0]["source_id"]
         if item_id == "eval-uncertain":
             answer = "The supplied reviewed evidence is insufficient to determine an answer."
@@ -138,3 +140,58 @@ def test_opted_in_live_eval_uses_same_no_store_provider_boundary(monkeypatch):
     serialized_calls = json.dumps(client.responses.calls, default=str)
     assert "rahul@example.com" not in serialized_calls.casefold()
     assert "98765" not in serialized_calls
+
+
+def test_eval_command_parser_and_output_file(monkeypatch, tmp_path, capsys):
+    fixture_path = tmp_path / "fixture.json"
+    output_path = tmp_path / "report.json"
+    parser = eval_command.Command().create_parser("manage.py", "run_tutor_evals")
+    options = vars(
+        parser.parse_args(
+            [
+                "--live",
+                "--model",
+                "fixture-model",
+                "--fixture",
+                str(fixture_path),
+                "--output",
+                str(output_path),
+            ]
+        )
+    )
+    report = {"passed": True, "mode": "live", "evaluated": 1}
+    captured = {}
+
+    def run_suite(**kwargs):
+        captured.update(kwargs)
+        return report
+
+    monkeypatch.setattr(eval_command, "run_tutor_eval_suite", run_suite)
+
+    eval_command.Command().handle(**options)
+
+    assert captured == {
+        "live": True,
+        "fixture_path": fixture_path,
+        "model": "fixture-model",
+    }
+    assert json.loads(output_path.read_text(encoding="utf-8")) == report
+    assert json.loads(capsys.readouterr().out) == report
+
+
+def test_eval_command_wraps_input_errors_and_fails_unsuccessful_report(monkeypatch):
+    monkeypatch.setattr(
+        eval_command,
+        "run_tutor_eval_suite",
+        lambda **kwargs: (_ for _ in ()).throw(ValueError("invalid fixture")),
+    )
+    with pytest.raises(CommandError, match="invalid fixture"):
+        eval_command.Command().handle(live=False, fixture=None, model="", output=None)
+
+    monkeypatch.setattr(
+        eval_command,
+        "run_tutor_eval_suite",
+        lambda **kwargs: {"passed": False, "mode": "offline", "evaluated": 1},
+    )
+    with pytest.raises(CommandError, match="evaluation cases failed"):
+        eval_command.Command().handle(live=False, fixture=None, model="  ", output=None)

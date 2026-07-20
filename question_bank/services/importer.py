@@ -4,10 +4,11 @@ import hashlib
 import json
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
@@ -15,6 +16,7 @@ from django.db.models.enums import ChoicesType
 from django.utils.dateparse import parse_datetime
 
 from curriculum.models import Concept
+from question_bank.media_assets import MediaAssetValidationError, normalize_media_assets
 from question_bank.models import (
     ContentSource,
     Item,
@@ -22,6 +24,9 @@ from question_bank.models import (
     ItemOption,
     ItemVersion,
     ReviewStatus,
+)
+from question_bank.services.external_candidates import (
+    collegedunia_blocked_question_origin,
 )
 from question_bank.services.validation import validate_item_version
 
@@ -127,6 +132,58 @@ def _validate_numeric_fields(record: Mapping[str, Any]) -> tuple[Decimal, int]:
     return difficulty, estimated_seconds
 
 
+def _evidence_citations(record: Mapping[str, Any]) -> list[dict[str, str]]:
+    payload = record.get("evidence_citations", [])
+    if not isinstance(payload, list):
+        raise BankImportError("'evidence_citations' must be an array")
+    normalized: list[dict[str, str]] = []
+    for index, raw in enumerate(payload, start=1):
+        if not isinstance(raw, dict):
+            raise BankImportError(f"evidence_citations[{index}] must be an object")
+        citation: dict[str, str] = {}
+        for key in ("title", "publisher", "url", "locator", "verified_on"):
+            value = raw.get(key)
+            if not isinstance(value, str) or not value.strip():
+                raise BankImportError(
+                    f"evidence_citations[{index}].{key} must be a nonempty string"
+                )
+            citation[key] = value.strip()
+        try:
+            parsed = urlsplit(citation["url"])
+        except ValueError:
+            parsed = None
+        if parsed is None or parsed.scheme != "https" or not parsed.netloc:
+            raise BankImportError(f"evidence_citations[{index}].url must be a valid HTTPS URL")
+        try:
+            date.fromisoformat(citation["verified_on"])
+        except ValueError as exc:
+            raise BankImportError(
+                f"evidence_citations[{index}].verified_on must be an ISO 8601 date"
+            ) from exc
+        evidence_date = raw.get("evidence_date")
+        if evidence_date not in (None, ""):
+            if not isinstance(evidence_date, str):
+                raise BankImportError(
+                    f"evidence_citations[{index}].evidence_date must be an ISO 8601 date"
+                )
+            try:
+                date.fromisoformat(evidence_date.strip())
+            except ValueError as exc:
+                raise BankImportError(
+                    f"evidence_citations[{index}].evidence_date must be an ISO 8601 date"
+                ) from exc
+            citation["evidence_date"] = evidence_date.strip()
+        normalized.append(citation)
+    return normalized
+
+
+def _media_assets(record: Mapping[str, Any]) -> list[dict[str, Any]]:
+    try:
+        return normalize_media_assets(record.get("media_assets", []))
+    except MediaAssetValidationError as exc:
+        raise BankImportError(str(exc)) from exc
+
+
 def _validate_option_payloads(options: list[Any]) -> None:
     if len(options) != 4:
         raise BankImportError("'options' must contain exactly four objects")
@@ -184,6 +241,15 @@ def _resolve_source(payload: Any) -> ContentSource:
     if not isinstance(payload, dict):
         raise BankImportError("'source' must be an object")
     external_id = _required_text(payload, "external_id")
+    source_url = str(payload.get("url", "")).strip()
+    if any(
+        collegedunia_blocked_question_origin(reference) is not None
+        for reference in (external_id, source_url)
+    ):
+        raise BankImportError(
+            "The Collegedunia NEET-PG question-paper collection is blocked from "
+            "question or answer ingestion."
+        )
     source_content_values = {
         "title": _required_text(payload, "title"),
         "source_type": _choice(
@@ -199,7 +265,7 @@ def _resolve_source(payload: Any) -> ContentSource:
             ContentSource.Provenance.UNVERIFIED,
         ),
         "citation": _required_text(payload, "citation"),
-        "url": str(payload.get("url", "")).strip(),
+        "url": source_url,
         "publisher": str(payload.get("publisher", "")).strip(),
         "publication_year": _publication_year(payload.get("publication_year")),
         "license_name": str(payload.get("license_name", "")).strip(),
@@ -330,7 +396,16 @@ def _import_record(record: Mapping[str, Any]) -> tuple[str, bool]:
 
     digest = _canonical_hash(record)
     item = Item.objects.filter(external_id=external_id).first()
-    if item and item.versions.filter(content_hash=digest).exists():
+    if item and item.versions.filter(external_provenance__isnull=False).exists():
+        raise BankImportError(
+            "Externally sourced items can only be revised through the governed adaptation workflow"
+        )
+    last_version = (
+        ItemVersion.objects.filter(item=item).order_by("-version_number").first()
+        if item is not None
+        else None
+    )
+    if last_version is not None and last_version.content_hash == digest:
         return "skipped", False
 
     source = _resolve_source(record.get("source"))
@@ -362,7 +437,6 @@ def _import_record(record: Mapping[str, Any]) -> tuple[str, bool]:
     ):
         raise BankImportError("An import cannot change an item's development-only classification")
 
-    last_version = item.versions.order_by("-version_number").first()
     version = ItemVersion.objects.create(
         item=item,
         version_number=(last_version.version_number if last_version else 0) + 1,
@@ -372,6 +446,20 @@ def _import_record(record: Mapping[str, Any]) -> tuple[str, bool]:
         explanation=_required_text(record, "explanation"),
         source=source,
         source_citation=_required_text(record, "source_citation"),
+        evidence_citations=_evidence_citations(record),
+        media_assets=_media_assets(record),
+        question_style=_choice(
+            record.get("question_style"),
+            ItemVersion.QuestionStyle,
+            "question_style",
+            ItemVersion.QuestionStyle.DIRECT,
+        ),
+        cognitive_level=_choice(
+            record.get("cognitive_level"),
+            ItemVersion.CognitiveLevel,
+            "cognitive_level",
+            ItemVersion.CognitiveLevel.UNDERSTANDING,
+        ),
         difficulty=difficulty,
         estimated_seconds=estimated_seconds,
         content_hash=digest,

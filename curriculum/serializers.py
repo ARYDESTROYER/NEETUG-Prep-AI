@@ -3,6 +3,7 @@ from __future__ import annotations
 from django.utils import timezone
 from rest_framework import serializers
 
+from common.content_access import local_draft_preview_disclosure
 from curriculum.models import (
     BlueprintSection,
     ExamBlueprint,
@@ -28,6 +29,7 @@ class ExamCycleSerializer(serializers.ModelSerializer):
     countdown_seconds = serializers.SerializerMethodField()
     countdown_state = serializers.SerializerMethodField()
     countdown = serializers.SerializerMethodField()
+    content_access = serializers.SerializerMethodField()
 
     class Meta:
         model = ExamCycle
@@ -46,6 +48,7 @@ class ExamCycleSerializer(serializers.ModelSerializer):
             "seconds_until_start",
             "countdown_seconds",
             "countdown",
+            "content_access",
             "server_time",
             "version",
             "source_title",
@@ -76,6 +79,17 @@ class ExamCycleSerializer(serializers.ModelSerializer):
             "seconds_remaining": self.get_seconds_until_start(obj),
             "starts_at": timezone.localtime(obj.starts_at).isoformat(),
         }
+
+    def get_content_access(self, obj: ExamCycle) -> dict:
+        from question_bank.services.content_access import (
+            LocalDraftPreviewUnavailable,
+            current_content_access_snapshot,
+        )
+
+        try:
+            return current_content_access_snapshot()
+        except LocalDraftPreviewUnavailable:
+            return local_draft_preview_disclosure()
 
 
 class ScoringPolicySerializer(serializers.ModelSerializer):
