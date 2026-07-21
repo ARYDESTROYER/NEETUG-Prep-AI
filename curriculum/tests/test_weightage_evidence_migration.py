@@ -20,6 +20,7 @@ def restore_current_migration_state():
     executor.migrate(executor.loader.graph.leaf_nodes())
 
 
+@pytest.mark.postgresql
 @pytest.mark.django_db(transaction=True)
 def test_0006_preserves_0005_ledger_and_appends_receipts_idempotently() -> None:
     call_command("seed_neetpg_curriculum", verbosity=0)

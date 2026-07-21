@@ -104,6 +104,7 @@ def _sequence_row(
     )
 
 
+@pytest.mark.postgresql
 @pytest.mark.django_db(transaction=True)
 def test_safe_manifest_is_deterministic_and_never_contains_row_content():
     private_marker = "private-learner-marker-must-not-leak"
@@ -519,6 +520,7 @@ def test_table_fingerprint_streams_in_primary_key_order_and_preserves_repeated_p
             cursor.execute(f"DROP TABLE IF EXISTS {second_table}")
 
 
+@pytest.mark.postgresql
 @pytest.mark.django_db(transaction=True)
 def test_postgresql_owned_sequence_behind_stored_keys_fails_closed():
     if connection.vendor != "postgresql":

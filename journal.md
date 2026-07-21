@@ -2264,3 +2264,24 @@
   completed failures were the now-repaired web contract assertion and six deterministic backend
   quality findings. Its PostgreSQL job was still executing the pre-fix tree when this receipt was
   recorded. No learner UI source, provider integration, deployment, or Codex security scan changed.
+
+## 2026-07-21 — Bounded PostgreSQL 17 CI lane
+
+- Investigated GitHub run `29757515791`: the PostgreSQL job attempted all 725 tests with four xdist
+  workers, stopped making progress after 79%, and was cancelled at the six-hour job limit without a
+  PostgreSQL error or deadlock report. The same full suite was already exercised by the Python
+  matrix and coverage jobs, so the PostgreSQL lane was narrowed to production-relevant persistence
+  behavior rather than retaining another unbounded whole-suite copy.
+- Declared a `postgresql` marker and tagged 18 high-signal tests covering PostgreSQL-only row locks
+  and sequence catalogs, concurrent idempotency, assessment locking/navigation, governed migration
+  history, curriculum constraints, startup/readiness behavior, and backup integrity. Added a sorted
+  node-id manifest plus an AST and real-pytest collection contract that fails if the marked set
+  drifts or a test gated by `connection.vendor != "postgresql"` is omitted.
+- The PostgreSQL 17 job now asserts the active Django backend vendor, applies all migrations, checks
+  the lane contract, runs the bounded suite sequentially with fail-fast timing diagnostics, and has
+  a 15-minute ceiling. Verification passed on SQLite with 16 passes and the two expected
+  PostgreSQL-only skips in 16.74 seconds, and twice on fresh PostgreSQL 17 containers with 18/18
+  passes. The complete ordinary backend regression passed 724 tests with the two expected skips in
+  139.26 seconds. The collection contract, complete Ruff lint/format, lockfile check, workflow YAML
+  parse, and whitespace checks passed; no product code, learner UI, deployment state, provider call,
+  or Codex security scan changed.

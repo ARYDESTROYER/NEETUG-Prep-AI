@@ -142,6 +142,7 @@ def _record_form_as_seen(
     return attempt
 
 
+@pytest.mark.postgresql
 def test_attempt_lock_targets_only_attempt_row_and_avoids_nullable_section_join():
     _environment, learner, _form, attempt = _assembled_attempt(total_questions=1)
 

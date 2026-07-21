@@ -101,6 +101,7 @@ jobs:
   postgres:
     name: PostgreSQL 17 integration
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     services:
       postgres:
         image: pgvector/pgvector:pg17
@@ -127,5 +128,12 @@ jobs:
         with:
           python-version: "3.13"
       - run: uv sync --frozen --all-groups
+      - name: Verify PostgreSQL backend
+        run: >-
+          uv run python manage.py shell -c
+          'from django.db import connection; assert connection.vendor == "postgresql", connection.vendor'
       - run: uv run python manage.py migrate --noinput
-      - run: uv run pytest -n auto
+      - name: Verify PostgreSQL lane contract
+        run: uv run pytest -q tests/test_postgresql_ci_contract.py
+      - name: Run bounded PostgreSQL integration suite
+        run: uv run pytest -n 0 -m postgresql --maxfail=1 --durations=20

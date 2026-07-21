@@ -36,6 +36,7 @@ def test_liveness_is_process_only(client):
     assert response.json() == {"status": "ok"}
 
 
+@pytest.mark.postgresql
 @pytest.mark.django_db
 def test_startup_checks_required_schema(client):
     response = client.get(reverse("startup"))
@@ -59,6 +60,7 @@ def test_api_schema_is_public(client):
     OPENAI_STORE=True,
     PUBLIC_BASE_URL="http://api.example.test",
 )
+@pytest.mark.postgresql
 def test_production_configuration_checks_fail_closed():
     findings = checks.run_checks(tags=[checks.Tags.security], include_deployment_checks=True)
     project_findings = {finding.id for finding in findings if finding.id.startswith("common.")}

@@ -5,6 +5,7 @@ from django.db.migrations.executor import MigrationExecutor
 from django.utils import timezone
 
 
+@pytest.mark.postgresql
 @pytest.mark.django_db(transaction=True)
 def test_0012_declares_guarded_base_managers_in_historical_state():
     executor = MigrationExecutor(connection)
@@ -45,6 +46,7 @@ def test_0012_declares_guarded_base_managers_in_historical_state():
         MigrationExecutor(connection).migrate(leaf_nodes)
 
 
+@pytest.mark.postgresql
 @pytest.mark.django_db(transaction=True)
 def test_0013_adds_fail_closed_rights_capability_defaults():
     executor = MigrationExecutor(connection)
@@ -76,6 +78,7 @@ def test_0013_adds_fail_closed_rights_capability_defaults():
         MigrationExecutor(connection).migrate(leaf_nodes)
 
 
+@pytest.mark.postgresql
 @pytest.mark.django_db(transaction=True)
 def test_0014_adds_guarded_append_only_external_source_classification():
     executor = MigrationExecutor(connection)
@@ -106,6 +109,7 @@ def test_0014_adds_guarded_append_only_external_source_classification():
         MigrationExecutor(connection).migrate(leaf_nodes)
 
 
+@pytest.mark.postgresql
 @pytest.mark.django_db(transaction=True)
 def test_0018_quarantines_pre_v2_review_or_serving_state_but_preserves_pending_drafts():
     executor = MigrationExecutor(connection)

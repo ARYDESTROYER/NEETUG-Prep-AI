@@ -15,6 +15,7 @@ def restore_current_migration_state():
     executor.migrate(executor.loader.graph.leaf_nodes())
 
 
+@pytest.mark.postgresql
 @pytest.mark.django_db(transaction=True)
 def test_0002_backfills_existing_neetpg_2026_rows():
     executor = MigrationExecutor(connection)
@@ -106,6 +107,7 @@ def test_0002_backfills_existing_neetpg_2026_rows():
     assert unrelated.syllabus_basis == ""
 
 
+@pytest.mark.postgresql
 @pytest.mark.django_db(transaction=True)
 def test_0003_backfills_one_foundation_domain_and_links_legacy_topics():
     executor = MigrationExecutor(connection)

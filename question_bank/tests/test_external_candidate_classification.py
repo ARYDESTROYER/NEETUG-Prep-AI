@@ -435,6 +435,7 @@ def test_classifier_is_dry_run_safe_and_idempotent():
     assert ExternalCandidateClassification.objects.get().payload_fingerprint == fingerprint
 
 
+@pytest.mark.postgresql
 @pytest.mark.django_db(transaction=True)
 def test_concurrent_classifier_runs_are_safely_idempotent():
     _source_fixture(
@@ -533,6 +534,7 @@ def test_classification_model_and_public_orm_are_append_only():
         ExternalCandidateClassification.objects.create(provenance=provenance)
 
 
+@pytest.mark.postgresql
 def test_only_an_authoritative_official_release_can_claim_exact_neetpg_occurrence():
     provenance = _source_fixture(
         dataset_id="HPAI-BSC/CareQA",

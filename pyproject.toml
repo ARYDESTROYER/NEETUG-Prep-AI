@@ -55,6 +55,7 @@ addopts = "-ra --strict-markers --strict-config"
 testpaths = ["tests", "accounts/tests", "curriculum/tests", "question_bank/tests", "assessments/tests", "learning/tests", "tutor/tests"]
 markers = [
   "integration: tests crossing module or persistence boundaries",
+  "postgresql: high-signal tests that exercise PostgreSQL-specific behavior or production persistence paths",
   "slow: deliberately expensive validation",
 ]
 

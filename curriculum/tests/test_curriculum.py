@@ -143,6 +143,7 @@ def test_topic_domain_must_belong_to_same_subject(seeded_curriculum):
     assert "domain" in exc_info.value.message_dict
 
 
+@pytest.mark.postgresql
 def test_weightage_provenance_and_entry_validation_constraints(seeded_curriculum):
     blueprint = seeded_curriculum
     invalid_profile = WeightageProfile(

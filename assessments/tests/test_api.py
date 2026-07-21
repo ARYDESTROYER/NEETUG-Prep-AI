@@ -1034,6 +1034,7 @@ def test_active_current_item_and_response_receipt_never_leak_answer_material():
     assert ResponseEvent.objects.filter(attempt=attempt).count() == 1
 
 
+@pytest.mark.postgresql
 def test_full_mock_current_item_supports_safe_active_section_navigation():
     environment = create_environment(
         total_questions=5,

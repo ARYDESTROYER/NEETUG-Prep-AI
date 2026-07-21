@@ -94,6 +94,7 @@ def _lesson_setup():
     return learner, activity
 
 
+@pytest.mark.postgresql
 def test_concurrent_lesson_requests_create_one_run_and_one_provider_call(settings):
     settings.AI_TUTOR_ENABLED = True
     settings.OPENAI_API_KEY = "test-only-key"

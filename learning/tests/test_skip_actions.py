@@ -300,6 +300,7 @@ def test_database_uniqueness_is_the_final_skip_idempotency_guard(due_plan):
     )
 
 
+@pytest.mark.postgresql
 @pytest.mark.django_db(transaction=True)
 def test_skip_waits_for_provisioning_and_cannot_leave_its_attempt_live():
     if connection.vendor != "postgresql":
