@@ -1,4 +1,8 @@
-import { safeApiErrorMessage, safeAssessmentLimitRecovery } from "@/lib/error-safety";
+import {
+  safeApiErrorCode,
+  safeApiErrorMessage,
+  safeAssessmentLimitRecovery,
+} from "@/lib/error-safety";
 import {
   GatewayIdentityConfigurationError,
   GATEWAY_CLIENT_COOKIE,
@@ -23,6 +27,11 @@ const COOKIE_INDEPENDENT_TOKEN_ISSUING_PATHS = new Set([
 const TOKEN_CLEARING_PATHS = new Set(["auth/logout/", "auth/me/delete/"]);
 
 type RouteContext = { params: Promise<{ path: string[] }> };
+
+type EffectiveAuthority = {
+  origin: string;
+  protocol: "http" | "https";
+};
 
 function jsonError(detail: string, status: number, headers?: HeadersInit) {
   const responseHeaders = new Headers(headers);
@@ -74,6 +83,47 @@ function sessionCookie(token: string, secure: boolean, clear = false) {
   return `${SESSION_COOKIE}=${value}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${age}${secure ? "; Secure" : ""}`;
 }
 
+function effectiveRequestAuthority(request: Request, requestUrl: URL): EffectiveAuthority {
+  const fallback: EffectiveAuthority = {
+    origin: requestUrl.origin,
+    protocol: requestUrl.protocol === "https:" ? "https" : "http",
+  };
+  const forwardedProto = request.headers.get("x-forwarded-proto");
+  const forwardedHost = request.headers.get("x-forwarded-host");
+  if (!forwardedProto || !forwardedHost) return fallback;
+
+  const normalizedProtocol = forwardedProto.toLowerCase();
+  if (
+    forwardedProto !== forwardedProto.trim()
+    || forwardedHost !== forwardedHost.trim()
+    || (normalizedProtocol !== "http" && normalizedProtocol !== "https")
+    || forwardedProto.includes(",")
+    || forwardedHost.includes(",")
+    || /[\s/?#@\\]/u.test(forwardedHost)
+  ) {
+    return fallback;
+  }
+  const protocol: EffectiveAuthority["protocol"] = normalizedProtocol;
+
+  try {
+    const forwardedUrl = new URL(`${protocol}://${forwardedHost}`);
+    if (
+      forwardedUrl.protocol !== `${protocol}:`
+      || !forwardedUrl.hostname
+      || forwardedUrl.username
+      || forwardedUrl.password
+      || forwardedUrl.pathname !== "/"
+      || forwardedUrl.search
+      || forwardedUrl.hash
+    ) {
+      return fallback;
+    }
+    return { origin: forwardedUrl.origin, protocol };
+  } catch {
+    return fallback;
+  }
+}
+
 function safePath(parts: string[]) {
   if (
     parts.length === 0 ||
@@ -119,10 +169,11 @@ async function boundedRequestBody(request: Request) {
 
 async function proxy(request: Request, context: RouteContext) {
   const requestUrl = new URL(request.url);
-  const secureCookie = requestUrl.protocol === "https:";
+  const effectiveAuthority = effectiveRequestAuthority(request, requestUrl);
+  const secureCookie = effectiveAuthority.protocol === "https";
   if (MUTATING_METHODS.has(request.method)) {
     const origin = request.headers.get("origin");
-    if (origin !== requestUrl.origin) {
+    if (origin !== effectiveAuthority.origin) {
       return jsonError("Cross-origin state changes are not allowed.", 403);
     }
   }
@@ -148,6 +199,7 @@ async function proxy(request: Request, context: RouteContext) {
   target.search = requestUrl.search;
 
   const headers = new Headers({ Accept: "application/json" });
+  headers.set("X-Forwarded-Proto", effectiveAuthority.protocol);
   const contentType = request.headers.get("content-type");
   const idempotencyKey = request.headers.get("idempotency-key");
   if (contentType) headers.set("Content-Type", contentType);
@@ -212,9 +264,11 @@ async function proxy(request: Request, context: RouteContext) {
       if (payload !== undefined) {
         if (!upstream.ok) {
           const assessmentLimit = safeAssessmentLimitRecovery(payload);
+          const code = safeApiErrorCode(payload);
           responseHeaders.set("Content-Type", "application/json");
           body = JSON.stringify({
             detail: safeApiErrorMessage(payload, `Request failed (${upstream.status}).`),
+            ...(code ? { code } : {}),
             ...(assessmentLimit ? {
               assessment_limit: {
                 code: assessmentLimit.code,

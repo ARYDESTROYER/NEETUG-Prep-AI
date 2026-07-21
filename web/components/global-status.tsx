@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
-import { api } from "@/lib/api";
+import { api, ApiError } from "@/lib/api";
 import type { ExamCycle, PreparednessProgress } from "@/lib/contracts";
 import { preparednessDisplay, preparednessRefreshDelays } from "@/lib/preparedness";
 import { useSession } from "@/lib/session";
@@ -21,10 +21,10 @@ export function GlobalStatus() {
   const { learner, status } = useSession();
   const [cycle, setCycle] = useState<ExamCycle | null>(null);
   const [remaining, setRemaining] = useState<number | null>(null);
-  const [cycleError, setCycleError] = useState(false);
+  const [cycleState, setCycleState] = useState<"loading" | "ready" | "setup" | "error">("loading");
   const [online, setOnline] = useState(true);
   const [preparedness, setPreparedness] = useState<PreparednessProgress | null>(null);
-  const [preparednessState, setPreparednessState] = useState<"idle" | "loading" | "ready" | "error">("idle");
+  const [preparednessState, setPreparednessState] = useState<"idle" | "loading" | "ready" | "setup" | "error">("idle");
 
   useEffect(() => {
     const updateOnline = () => setOnline(navigator.onLine);
@@ -37,8 +37,12 @@ export function GlobalStatus() {
       .then((data) => {
         setCycle(data);
         setRemaining(data.countdown_seconds);
+        setCycleState("ready");
       })
-      .catch(() => setCycleError(true));
+      .catch((error) => {
+        if (controller.signal.aborted) return;
+        setCycleState(error instanceof ApiError && error.isExamCycleNotConfigured ? "setup" : "error");
+      });
     return () => {
       controller.abort();
       window.clearTimeout(initialOnlineCheck);
@@ -65,8 +69,12 @@ export function GlobalStatus() {
           setPreparedness(data);
           setPreparednessState("ready");
         })
-        .catch(() => {
-          if (!controller.signal.aborted && index === 0) setPreparednessState("error");
+        .catch((error) => {
+          if (!controller.signal.aborted && index === 0) {
+            setPreparednessState(
+              error instanceof ApiError && error.isExamCycleNotConfigured ? "setup" : "error",
+            );
+          }
         })
         .finally(() => controllers.delete(controller));
     }, delay));
@@ -95,14 +103,20 @@ export function GlobalStatus() {
           <span>{cycle.content_access.notice}</span>
         </div>
       )}
-      <div className="countdown-bar" role="timer" aria-live="off">
+      <div
+        className={`countdown-bar ${cycleState === "setup" ? "is-setup" : ""}`}
+        role={cycleState === "ready" ? "timer" : "status"}
+        aria-live={cycleState === "setup" ? "polite" : "off"}
+      >
         <span className="countdown-label">NEET-PG</span>
         {remaining !== null && cycle ? (
           <span>
             {cycle.countdown_state === "UPCOMING" ? "Exam begins in" : cycle.countdown_state.toLowerCase()} {" "}
             <strong>{values.days}d</strong> {values.hours}h {values.minutes}m
           </span>
-        ) : cycleError ? (
+        ) : cycleState === "setup" ? (
+          <span>Exam cycle setup pending</span>
+        ) : cycleState === "error" ? (
           <span>Verified exam countdown unavailable</span>
         ) : (
           <span className="loading-line">Loading verified exam date…</span>
@@ -120,7 +134,7 @@ function PreparednessBar({
   state,
 }: {
   progress: PreparednessProgress | null;
-  state: "idle" | "loading" | "ready" | "error";
+  state: "idle" | "loading" | "ready" | "setup" | "error";
 }) {
   if (state === "loading" || state === "idle") {
     return (
@@ -133,6 +147,17 @@ function PreparednessBar({
           <div className="preparedness-meter-placeholder" />
           <small>Loading conservative confidence and coverage status</small>
         </div>
+      </section>
+    );
+  }
+  if (state === "setup") {
+    return (
+      <section className="preparedness-strip is-setup" role="status" aria-live="polite">
+        <div className="preparedness-heading">
+          <span>Your preparedness</span>
+          <strong>Study cycle setup pending</strong>
+        </div>
+        <p>Preparedness starts after the current NEET-PG cycle is published. No score or confidence has been inferred.</p>
       </section>
     );
   }

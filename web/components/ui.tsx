@@ -50,6 +50,36 @@ function AssessmentLimitState({ error }: { error: ApiError }) {
   );
 }
 
+function ExamCycleSetupState({ retry }: { retry?: () => void }) {
+  return (
+    <div className="state-panel state-setup" role="status" aria-live="polite">
+      <p className="eyebrow">Setup pending</p>
+      <h2>The NEET-PG study cycle is being set up.</h2>
+      <p>An administrator still needs to publish the current exam cycle before Clarity can build your study plan.</p>
+      <p className="fine-print">No study plan, preparedness level, or score has been inferred.</p>
+      <div className="button-row">
+        {retry && <button className="button" onClick={retry}>Check again</button>}
+        <Link className="text-link" href="/">Return home</Link>
+      </div>
+    </div>
+  );
+}
+
+function ContentSetupState({ error, retry }: { error: ApiError; retry?: () => void }) {
+  return (
+    <div className="state-panel state-content" role="status" aria-live="polite">
+      <p className="eyebrow">Content not ready</p>
+      <h2>The reviewed question set is still being prepared.</h2>
+      <p>{error.message}</p>
+      <p className="fine-print">Clarity never invents replacement questions. An operator must release enough eligible items before this assessment can begin.</p>
+      <div className="button-row">
+        {retry && <button className="button" onClick={retry}>Check again</button>}
+        <Link className="text-link" href="/dashboard">Return to dashboard</Link>
+      </div>
+    </div>
+  );
+}
+
 export function LoadingState({ label = "Loading your next step…" }: { label?: string }) {
   return (
     <div className="state-panel" role="status" aria-live="polite">
@@ -73,21 +103,20 @@ export function ErrorState({
   const contentUnavailable = apiError?.isContentUnavailable;
   const offline = apiError?.isOffline;
   if (apiError && dailyAllocationLimit) return <AssessmentLimitState error={apiError} />;
+  if (apiError?.isExamCycleNotConfigured) return <ExamCycleSetupState retry={retry} />;
+  if (apiError && contentUnavailable) return <ContentSetupState error={apiError} retry={retry} />;
   return (
-    <div className={`state-panel state-error ${contentUnavailable ? "state-content" : ""}`} role="alert">
-      <p className="eyebrow">{offline ? "Connection interrupted" : contentUnavailable ? "Content not ready" : "Something went wrong"}</p>
-      <h2>{title ?? (contentUnavailable ? "No eligible question set is available yet." : "We couldn’t load this safely.")}</h2>
+    <div className="state-panel state-error" role="alert">
+      <p className="eyebrow">{offline ? "Connection interrupted" : "Something went wrong"}</p>
+      <h2>{title ?? "We couldn’t load this safely."}</h2>
       <p>
         {error instanceof Error ? error.message : "Please try again. No answer or score was assumed saved."}
       </p>
       {apiError?.retryAfterSeconds && (
         <p className="fine-print">Try again in about {apiError.retryAfterSeconds} second{apiError.retryAfterSeconds === 1 ? "" : "s"}. Your completed work is already saved.</p>
       )}
-      {contentUnavailable && (
-        <p className="fine-print">Clarity never invents replacement questions. The configured content mode must supply enough eligible items before an exam can begin.</p>
-      )}
       <div className="button-row">
-        {retry && <button className="button" onClick={retry}>{contentUnavailable ? "Check again" : "Try again"}</button>}
+        {retry && <button className="button" onClick={retry}>Try again</button>}
         <Link className="text-link" href="/dashboard">Return to dashboard</Link>
       </div>
     </div>

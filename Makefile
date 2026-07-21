@@ -1,3 +1,5 @@
+LOCAL_COMPOSE = docker compose -f compose.yaml -f compose.local.yaml
+
 .PHONY: install install-web migrate seed seed-mock seed-mock-dry-run audit-mock audit-mock-db seed-preview seed-preview-dry-run audit-preview audit-preview-db compose-seed-preview compose-audit-preview compose-up-preview test test-all test-web lint lint-web format check check-all check-web dependencies backup-restore-drill run run-web worker beat
 
 install:
@@ -43,16 +45,16 @@ audit-preview-db:
 	uv run python manage.py audit_neetpg_image_v1 --database
 
 compose-seed-preview:
-	docker compose exec -T api uv run --no-sync python manage.py seed_neetpg_local_preview
+	$(LOCAL_COMPOSE) exec -T api uv run --no-sync python manage.py seed_neetpg_local_preview
 
 compose-audit-preview:
-	docker compose exec -T api uv run --no-sync python manage.py audit_neetpg_mock_v1 --database
-	docker compose exec -T api uv run --no-sync python manage.py audit_neetpg_requested_concepts_v1 --database
-	docker compose exec -T api uv run --no-sync python manage.py audit_neetpg_high_weightage_v1 --database
-	docker compose exec -T api uv run --no-sync python manage.py audit_neetpg_image_v1 --database
+	$(LOCAL_COMPOSE) exec -T api uv run --no-sync python manage.py audit_neetpg_mock_v1 --database
+	$(LOCAL_COMPOSE) exec -T api uv run --no-sync python manage.py audit_neetpg_requested_concepts_v1 --database
+	$(LOCAL_COMPOSE) exec -T api uv run --no-sync python manage.py audit_neetpg_high_weightage_v1 --database
+	$(LOCAL_COMPOSE) exec -T api uv run --no-sync python manage.py audit_neetpg_image_v1 --database
 
 compose-up-preview:
-	docker compose up --build --detach --wait
+	$(LOCAL_COMPOSE) up --build --detach --wait
 	$(MAKE) compose-seed-preview
 
 test:

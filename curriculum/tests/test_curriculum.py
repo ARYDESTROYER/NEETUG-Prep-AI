@@ -396,6 +396,19 @@ def test_current_cycle_countdown_is_public_and_uses_server_time(seeded_curriculu
     }
 
 
+def test_current_cycle_without_configuration_returns_stable_setup_error():
+    response = APIClient().get(reverse("curriculum:current-exam-cycle"))
+
+    assert response.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+    assert response.data == {
+        "error": {
+            "status": status.HTTP_503_SERVICE_UNAVAILABLE,
+            "code": "exam_cycle_not_configured",
+            "detail": {"detail": "No exam cycle is configured."},
+        }
+    }
+
+
 @override_settings(DEBUG=True, LOCAL_DRAFT_PREVIEW_RELEASE=CATALOG_RELEASE_ID)
 def test_current_cycle_discloses_local_draft_preview(seeded_curriculum):
     response = APIClient().get(reverse("curriculum:current-exam-cycle"))

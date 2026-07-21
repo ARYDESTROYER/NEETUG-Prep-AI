@@ -36,6 +36,23 @@ def test_liveness_is_process_only(client):
     assert response.json() == {"status": "ok"}
 
 
+@override_settings(
+    SECURE_SSL_REDIRECT=True,
+    SECURE_PROXY_SSL_HEADER=("HTTP_X_FORWARDED_PROTO", "https"),
+)
+def test_ssl_redirect_accepts_gateway_forwarded_https(client):
+    insecure_response = client.get(reverse("health"))
+    forwarded_https_response = client.get(
+        reverse("health"),
+        HTTP_X_FORWARDED_PROTO="https",
+    )
+
+    assert insecure_response.status_code == 301
+    assert insecure_response["Location"] == "https://testserver/health/"
+    assert forwarded_https_response.status_code == 200
+    assert forwarded_https_response.json() == {"status": "ok"}
+
+
 @pytest.mark.postgresql
 @pytest.mark.django_db
 def test_startup_checks_required_schema(client):

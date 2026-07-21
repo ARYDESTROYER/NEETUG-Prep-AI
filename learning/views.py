@@ -23,6 +23,7 @@ from assessments.public_scope import (
 )
 from assessments.serializers import AttemptSerializer
 from assessments.services import assemble_test_form, create_attempt
+from curriculum.exceptions import ExamCycleNotConfigured
 from curriculum.models import Concept, ExamCycle, Subject
 from learning.activity_events import (
     ActivityEventConflict,
@@ -100,7 +101,7 @@ def current_cycle() -> ExamCycle:
     if cycle is None:
         cycle = current_neet_pg_cycles().order_by("-starts_at").first()
     if cycle is None:
-        raise serializers.ValidationError("No exam cycle is configured.")
+        raise ExamCycleNotConfigured
     return cycle
 
 

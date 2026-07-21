@@ -89,12 +89,22 @@ def seeded_composite_preview(settings):
     }
 
 
-def test_compose_backend_services_default_to_the_finalized_composite_release():
-    compose = (Path(__file__).resolve().parents[2] / "compose.yaml").read_text()
+def test_local_compose_overlay_enables_the_finalized_composite_release_explicitly():
+    root = Path(__file__).resolve().parents[2]
+    compose = (root / "compose.yaml").read_text()
+    local_overlay = (root / "compose.local.yaml").read_text()
     expected = "NEETPG_LOCAL_DRAFT_PREVIEW_RELEASE: 2026-V2+2026-S1+2026-C1+2026-I1"
+    attestation = "NEETPG_LOCAL_PERSONAL_USE_ATTESTATION: INDEPENDENT_CLINICIANS"
+    disabled_release = 'NEETPG_LOCAL_DRAFT_PREVIEW_RELEASE: ""'
+    disabled_attestation = 'NEETPG_LOCAL_PERSONAL_USE_ATTESTATION: ""'
 
-    assert compose.count(expected) == 4
-    assert "NEETPG_LOCAL_DRAFT_PREVIEW_RELEASE: 2026-V2\n" not in compose
+    assert compose.count(disabled_release) == 4
+    assert compose.count(disabled_attestation) == 4
+    assert expected not in compose
+    assert attestation not in compose
+    assert local_overlay.count(expected) == 4
+    assert local_overlay.count(attestation) == 4
+    assert "NEETPG_LOCAL_DRAFT_PREVIEW_RELEASE: 2026-V2\n" not in local_overlay
 
 
 def test_composite_seed_dry_run_reconciles_then_rolls_back_every_component():

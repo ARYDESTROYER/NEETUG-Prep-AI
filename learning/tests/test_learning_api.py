@@ -62,6 +62,22 @@ def client_for(learner: Learner) -> APIClient:
     return client
 
 
+@pytest.mark.parametrize("url_name", ["next-action", "preparedness"])
+def test_cycle_dependent_learner_endpoints_return_stable_setup_error(url_name):
+    learner = Learner.objects.create(daily_minutes=45)
+
+    response = client_for(learner).get(reverse(url_name))
+
+    assert response.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+    assert response.data == {
+        "error": {
+            "status": status.HTTP_503_SERVICE_UNAVAILABLE,
+            "code": "exam_cycle_not_configured",
+            "detail": {"detail": "No exam cycle is configured."},
+        }
+    }
+
+
 def test_minimal_home_plan_progress_and_activity_lifecycle_api():
     environment = create_environment(total_questions=3, item_count=5, subject_count=3)
     learner = Learner.objects.create(daily_minutes=45)

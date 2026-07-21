@@ -2285,3 +2285,74 @@
   139.26 seconds. The collection contract, complete Ruff lint/format, lockfile check, workflow YAML
   parse, and whitespace checks passed; no product code, learner UI, deployment state, provider call,
   or Codex security scan changed.
+
+## 2026-07-21 — Reverse-proxy and empty-deployment recovery
+
+- Reproduced the public deployment at `clarity.testingurl.cloud`. DNS, the Let's Encrypt certificate,
+  HTTP-to-HTTPS redirect, gateway sessions, cross-origin rejection, database, cache, schema, exam
+  configuration, and learner API transport were healthy. Readiness remained `503` solely because
+  the deployed database contained zero eligible OPERATIONAL questions; Pathfinder provisioning
+  therefore returned the truthful capacity error instead of inventing content.
+- Hardened the learner gateway's effective public origin behind a trusted TLS-terminating proxy. A
+  strictly validated, complete `X-Forwarded-Proto`/`X-Forwarded-Host` pair now drives same-origin
+  writes and Secure cookies; malformed, partial, or multi-hop values fall back to the request URL.
+  The gateway synthesizes only the validated protocol for Django so production
+  `SECURE_SSL_REDIRECT` does not redirect private HTTP upstream requests. Added an nginx deployment
+  example and marked the Compose draft-preview profile as local development only.
+- Added a stable `503 exam_cycle_not_configured` API contract and allowed only that code through the
+  gateway. The countdown, preparedness strip, and learner body now render neutral setup-pending
+  states without inferring a plan or score. The exact deployed empty-question response is classified
+  as governed content unavailability and renders the existing calm content-not-ready state.
+- Browser-tested the populated local Pathfinder through successful eight-question provisioning and
+  inspected the assessment at desktop and 390x844 widths. In a separate migrated database, tested
+  both a truly empty install and a configured NEET-PG cycle with no question content at desktop and
+  mobile widths. Direct mobile loads had no horizontal overflow; the navigation drawer, setup state,
+  and content-capacity state rendered correctly, and the browser logged no warnings or errors. The
+  disposable SQLite harness logged one transient `database is locked` response when four first-load
+  requests attempted simultaneous writes; a subsequent request succeeded and the PostgreSQL public
+  deployment is not subject to SQLite's single-writer limitation.
+- Final verification passed: 728 backend tests with two expected SQLite skips, 33 learner web tests
+  after a Node 24 production build, complete Ruff lint/format, MyPy across 172 source files, ESLint,
+  TypeScript, migration-drift checks, Django system checks, Compose rendering, and whitespace checks.
+  No provider call or security scan was run. Public pilot readiness is still blocked until a governed
+  operational question release is loaded into the deployed database.
+
+## 2026-07-22 — Public-pilot deployment report audit and recovery
+
+- Triangulated all six deployment-agent claims against source, tests, rendered Compose, the local
+  app, and `clarity.testingurl.cloud`. The reverse-proxy origin mismatch, Django HTTPS redirect
+  cycle, base-Compose draft-preview default, and destructive empty-capacity presentation were
+  genuine. A governed 510-question promotion workflow already existed but was poorly named and
+  undocumented. The proposed unset-versus-empty environment bug was false: settings normalize
+  unset, empty, and whitespace-only values to the same disabled state.
+- Hardened the learner gateway to accept only a complete, strictly validated forwarded host/proto
+  pair from the trusted edge, use its canonical origin for write checks and Secure cookies, and
+  synthesize only the validated protocol upstream. Added a stable
+  `503 exam_cycle_not_configured` backend code and bounded gateway projection; the countdown,
+  preparedness strip, cycle setup, and all known operational-capacity envelopes now render as calm
+  status states without inventing readiness, mastery, or score evidence.
+- Split the loopback draft-preview capability into explicit `compose.local.yaml`. The base Compose
+  services now override both preview variables to blank even when `.env` or the caller environment
+  contains unsafe values; the local overlay alone restores the exact composite release and
+  attestation in migrate, API, worker, and beat. Rendered-config verification under deliberately
+  nonblank caller variables confirmed all four base values remain blank and all four layered values
+  resolve to the pinned composite capability.
+- Added the clearer `release_neetpg_pilot_catalogs` alias and documented the production seed,
+  catalog audit, rollback-only dry run, accountable internal reviewer identifiers, atomic release,
+  nginx headers, and Node 24 build path. The governed release serves exactly 510 V2+S1 questions;
+  it does not release C1/I1 or establish psychometric quality. Strict readiness correctly remains
+  `503` until governed operational learning resources cover all 19 weighted subjects.
+- Browser-tested a populated local Pathfinder through successful eight-question provisioning and
+  verified the public nginx deployment could create a guest and provision an assessment without a
+  403 or redirect loop. In an isolated migrated database with one exam cycle, 19 draft samples, and
+  zero operational questions, verified the neutral content-setup state at 1280x720 and 390x844: no
+  alert semantics, no horizontal overflow, and no browser warnings or errors. The current public
+  host was still running the loopback-only local draft preview, so it must be redeployed with the
+  production release workflow before the two-person Internet pilot.
+- Final non-security verification passed: 729 backend tests with two expected PostgreSQL-only
+  skips, 33 learner tests after a Node 24 production build, six post-review focused backend tests,
+  a direct rollback-only 510-question pilot-alias release test, Ruff lint/format, MyPy over 173
+  source files, ESLint, TypeScript, lockfile, migration-drift, Django system and deploy checks,
+  base/layered Compose rendering, and whitespace checks. One
+  disposable SQLite browser harness logged a transient concurrent-write lock and immediately
+  recovered; the target deployment uses PostgreSQL. No provider call or Codex security scan ran.

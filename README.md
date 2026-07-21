@@ -176,9 +176,11 @@ decisions. Formal editorial, rights, psychometric, and public-release workflows 
 Operational readiness remains `503`, and `ItemVersion.objects.operational()` remains empty, because
 the personal-use overlay is not publication.
 
-The checked-in Compose development services now default every backend process to this exact
-composite personal-use capability and bind API and web ports to `127.0.0.1`. Non-Compose local runs
-must opt in with both environment variables above. This closed loopback profile also raises both
+The base Compose file keeps this capability disabled. The explicit `compose.local.yaml` overlay
+enables it for every backend process, and the Make preview targets always layer that file. Never
+layer the local overlay onto a public deployment. Non-Compose local runs must opt in with both
+environment variables above. Empty or whitespace-only values intentionally behave like unset and
+leave draft preview disabled. This closed loopback profile also raises both
 registered and guest short-assessment allocations to a bounded 40 per rolling 24 hours, which is
 enough for an intensive personal study or POC day without removing frozen-form abuse protection.
 The generic settings remain 12 for registered learners and 6 for guests, and the stricter full-mock
@@ -211,15 +213,82 @@ make compose-seed-preview
 make compose-audit-preview
 ```
 
-The startup target keeps the frontend optional. Include the removable web profile with:
+The startup target keeps the frontend optional. Include the removable web profile with the same
+explicit local overlay:
 
 ```bash
-docker compose --profile web up --build --detach --wait
+docker compose -f compose.yaml -f compose.local.yaml --profile web up --build --detach --wait
 ```
 
 Compose runs migrations through a one-shot service before starting the API, worker, or scheduler.
-Migrations deliberately do not import learner content, so a raw `docker compose up` on a new volume
-must still be followed by `make compose-seed-preview`; `make compose-up-preview` performs both.
+Migrations deliberately do not import learner content. The base `docker compose up` therefore has
+no draft-content capability; `make compose-up-preview` explicitly applies the loopback overlay,
+waits for the services, and imports the pinned preview.
+
+### Closed two-person pilot on a public hostname
+
+Do not expose the loopback draft-preview overlay on a public hostname and do not add an environment
+switch that bypasses content review. A public pilot must run with production settings and both
+`NEETPG_LOCAL_*` values blank. Restrict the site to the intended participants at the trusted edge
+(for example, nginx Basic Auth or an equivalent access-control layer) in addition to the app's
+separate learner accounts.
+
+The repository includes a governed, transactional release path for the exact pinned V2+S1 bank of
+510 questions. It validates the immutable manifests and exact database projection, records
+append-only medical, item-writing, source, and rights decisions, supports a rollback-only dry run,
+and reconciles all 510 rows through the operational serving manager. Reviewer values are private
+audit identifiers and are never included in learner assessment payloads; they must map to the real
+accountable people who performed the reviews.
+
+After migrations, seed and audit the two exact catalogs:
+
+```bash
+uv run python manage.py seed_neetpg --skip-development-bank
+uv run python manage.py seed_neetpg_mock_v1
+uv run python manage.py seed_neetpg_requested_concepts_v1
+uv run python manage.py audit_neetpg_mock_v1 --database
+uv run python manage.py audit_neetpg_requested_concepts_v1 --database
+```
+
+Then validate the complete release transaction without committing it:
+
+```bash
+uv run python manage.py release_neetpg_pilot_catalogs \
+  --medical-reviewer INTERNAL_CLINICAL_REVIEWER_ID \
+  --item-writing-reviewer INTERNAL_ITEM_REVIEWER_ID \
+  --owner-reviewer INTERNAL_CONTENT_OWNER_ID \
+  --dry-run
+```
+
+Inspect the JSON receipt. Only after the named review responsibilities are true, repeat the exact
+command without `--dry-run`. The operation is atomic and idempotent; a successful receipt reports
+`operational_eligible_items: 510`. The older `release_neetpg_local_catalogs` command remains as a
+compatibility alias for the same workflow.
+
+This release is enough to exercise Pathfinder, targeted study, review, and bounded full mocks in a
+small POC. It does not release the C1/I1 preview-only catalogs, establish psychometric calibration,
+or guarantee preparation quality. Strict `/health/ready/` also remains `503` until every weighted
+subject has a governed operational learning resource. Use `/health/` for process liveness and
+`/health/startup/` for database/migration startup checks; do not relabel an incomplete readiness
+response as ready. The full launch gates remain listed below.
+
+For nginx, overwrite client-supplied forwarding headers on the Next.js location:
+
+```nginx
+proxy_set_header Host $host;
+proxy_set_header X-Forwarded-Host $host;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_pass http://127.0.0.1:3000;
+```
+
+The complete gateway rationale is in `web/README.md`. The production web build needs the project's
+development build toolchain during `npm ci`, even though the resulting server runs in production:
+
+```bash
+npm ci --include=dev
+npm run build
+npm run start -- --hostname 127.0.0.1 --port 3000
+```
 
 ### Local PostgreSQL backup/restore drill
 

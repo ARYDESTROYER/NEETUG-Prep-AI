@@ -4,6 +4,7 @@ from rest_framework import permissions
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from curriculum.exceptions import ExamCycleNotConfigured
 from curriculum.models import ExamBlueprint, ExamCycle
 from curriculum.serializers import ExamBlueprintSerializer, ExamCycleSerializer
 
@@ -18,12 +19,17 @@ class CurrentExamCycleView(APIView):
     permission_classes = (permissions.AllowAny,)
 
     def get(self, request) -> Response:
-        cycle = get_object_or_404(
-            _cycle_queryset(),
-            exam_family__code="neet-pg",
-            exam_family__is_current=True,
-            is_current=True,
+        cycle = (
+            _cycle_queryset()
+            .filter(
+                exam_family__code="neet-pg",
+                exam_family__is_current=True,
+                is_current=True,
+            )
+            .first()
         )
+        if cycle is None:
+            raise ExamCycleNotConfigured
         server_time = timezone.now()
         return Response(ExamCycleSerializer(cycle, context={"server_time": server_time}).data)
 

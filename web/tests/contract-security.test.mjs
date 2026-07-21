@@ -25,8 +25,10 @@ test("browser API uses a same-origin, cookie-backed session boundary", async () 
 
   assert.match(proxy, /HttpOnly/);
   assert.match(proxy, /SameSite=Lax/);
-  assert.match(proxy, /requestUrl\.protocol === "https:"/);
-  assert.match(proxy, /origin !== requestUrl\.origin/);
+  assert.match(proxy, /x-forwarded-proto/);
+  assert.match(proxy, /x-forwarded-host/);
+  assert.match(proxy, /origin !== effectiveAuthority\.origin/);
+  assert.match(proxy, /headers\.set\("X-Forwarded-Proto", effectiveAuthority\.protocol\)/);
   assert.match(proxy, /"Cache-Control": "no-store"/);
   assert.match(proxy, /Vary: "Cookie"/);
   assert.match(proxy, /redactTokenFields\(payload\)/);
@@ -101,6 +103,8 @@ test("proxy enforces origin, hides issued tokens, and rotates an HttpOnly cookie
         clientIdentity: request.headers["x-clarity-client-identity"],
         cookie: request.headers.cookie,
         forwardedFor: request.headers["x-forwarded-for"],
+        forwardedHost: request.headers["x-forwarded-host"],
+        forwardedProto: request.headers["x-forwarded-proto"],
         host: request.headers.host,
         body: Buffer.concat(chunks).toString("utf8"),
       };
@@ -125,7 +129,7 @@ test("proxy enforces origin, hides issued tokens, and rotates an HttpOnly cookie
         response.end(JSON.stringify({ detail: "Invalid credentials." }));
         return;
       }
-      const responseStatus = ["error-token", "content-error"].includes(shape ?? "") ? 400 : shape === "array-error" ? 500 : shape === "assessment-limit" ? 429 : 200;
+      const responseStatus = ["error-token", "content-error"].includes(shape ?? "") ? 400 : shape === "array-error" ? 500 : shape === "assessment-limit" ? 429 : shape === "exam-cycle-not-configured" ? 503 : 200;
       response.writeHead(responseStatus, {
         "content-type": "application/json",
         "set-cookie": "upstream_cookie=must_not_escape",
@@ -138,6 +142,7 @@ test("proxy enforces origin, hides issued tokens, and rotates an HttpOnly cookie
       else if (shape === "error-token") response.end(JSON.stringify({ token: "must-not-rotate", detail: "Invalid credentials." }));
       else if (shape === "content-error") response.end(JSON.stringify({ detail: "Only 0 fresh operational items are available; 8 are required." }));
       else if (shape === "assessment-limit") response.end(JSON.stringify({ error: { status: 429, code: "assessment_daily_limit", detail: { detail: "The daily assessment creation limit has been reached.", assessment_limit: { code: "assessment_daily_limit", retry_after_seconds: 43210, retry_at: "2026-07-18T21:30:00+05:30", limit: 6, attempts_used: 6, latest_completed_attempt_id: "123e4567-e89b-42d3-a456-426614174000", database_secret: "must-not-escape" } } } }));
+      else if (shape === "exam-cycle-not-configured") response.end(JSON.stringify({ error: { status: 503, code: "exam_cycle_not_configured", detail: { detail: "No exam cycle is configured." } } }));
       else if (shape === "array-error") response.end(JSON.stringify(["database password=must-not-escape"]));
       else if (shape === "nested-token") response.end(JSON.stringify({ token: "rotated-secret", learner: { id: "learner-1", session_token: "nested-secret" }, metadata: { refresh_token: "nested-refresh", safe: "yes" } }));
       else if (shape === "long-token") response.end(JSON.stringify({ token: "x".repeat(4_097), learner: { id: "learner-1" } }));
@@ -200,6 +205,8 @@ test("proxy enforces origin, hides issued tokens, and rotates an HttpOnly cookie
   assert.equal(received.authorization, "Bearer prior-secret");
   assert.equal(received.cookie, undefined);
   assert.equal(received.forwardedFor, undefined);
+  assert.equal(received.forwardedHost, undefined);
+  assert.equal(received.forwardedProto, "http");
   assert.match(received.host, /^127\.0\.0\.1:/);
   const identityParts = received.clientIdentity.split(".");
   assert.equal(identityParts.length, 3);
@@ -216,8 +223,73 @@ test("proxy enforces origin, hides issued tokens, and rotates an HttpOnly cookie
     /neetpg_client=([^;,\s]+)/,
   )?.[1];
   assert.ok(clientCookie);
-
   const firstClientIdentity = received.clientIdentity;
+
+  const partialForwardedPair = await worker.fetch(
+    new Request("http://127.0.0.1/api/backend/auth/login/?source=partial-forwarded-pair", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "http://127.0.0.1",
+        "x-forwarded-proto": "https",
+      },
+      body: "{}",
+    }),
+    env,
+    context,
+  );
+  assert.equal(partialForwardedPair.status, 200);
+  assert.doesNotMatch(partialForwardedPair.headers.get("set-cookie") ?? "", /; Secure/);
+  assert.equal(received.forwardedProto, "http");
+
+  const forwardedHttps = await worker.fetch(
+    new Request("http://127.0.0.1/api/backend/auth/login/?source=forwarded-https", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "https://example.com",
+        "x-forwarded-host": "example.com:443",
+        "x-forwarded-proto": "https",
+      },
+      body: "{}",
+    }),
+    env,
+    context,
+  );
+  assert.equal(forwardedHttps.status, 200);
+  assert.match(forwardedHttps.headers.get("set-cookie") ?? "", /; Secure/);
+  assert.equal(received.forwardedHost, undefined);
+  assert.equal(received.forwardedProto, "https");
+  assert.match(received.host, /^127\.0\.0\.1:/);
+
+  for (const forwardedHeaders of [
+    {
+      origin: "https://evil.example",
+      "x-forwarded-host": "example.com",
+      "x-forwarded-proto": "https",
+    },
+    {
+      origin: "https://example.com",
+      "x-forwarded-proto": "https",
+    },
+    {
+      origin: "https://example.com",
+      "x-forwarded-host": "example.com, internal.example",
+      "x-forwarded-proto": "https",
+    },
+  ]) {
+    const rejectedForwardedOrigin = await worker.fetch(
+      new Request("http://127.0.0.1/api/backend/auth/login/", {
+        method: "POST",
+        headers: { "content-type": "application/json", ...forwardedHeaders },
+        body: "{}",
+      }),
+      env,
+      context,
+    );
+    assert.equal(rejectedForwardedOrigin.status, 403);
+  }
+
   await worker.fetch(
     new Request("http://localhost/api/backend/auth/login/?source=stable-client", {
       method: "POST",
@@ -407,6 +479,17 @@ test("proxy enforces origin, hides issued tokens, and rotates an HttpOnly cookie
   );
   assert.equal(contentFailure.status, 400);
   assert.deepEqual(await contentFailure.json(), { detail: "Only 0 fresh operational items are available; 8 are required." });
+
+  const examCycleNotConfigured = await worker.fetch(
+    new Request("http://localhost/api/backend/exam-cycles/current/?shape=exam-cycle-not-configured"),
+    env,
+    context,
+  );
+  assert.equal(examCycleNotConfigured.status, 503);
+  assert.deepEqual(await examCycleNotConfigured.json(), {
+    detail: "No exam cycle is configured.",
+    code: "exam_cycle_not_configured",
+  });
 
   const assessmentLimit = await worker.fetch(
     new Request("http://localhost/api/backend/me/next-action/provision/?shape=assessment-limit", {
@@ -614,7 +697,10 @@ test("learner contract and route surface stay centralized and honest", async () 
   assert.match(routes[7], /content\.must_know/);
   assert.match(routes[7], /content\.retrieval_prompt/);
   assert.doesNotMatch(routes[7], /gap_summary|learning_objectives|teaching_blocks|retrieval_check|source_links/);
-  assert.match(api, /this\.status === 400 && this\.message\.toLowerCase\(\)\.includes\("fresh operational items"\)/);
+  assert.match(
+    api,
+    /get isContentUnavailable\(\) \{\s*return isContentUnavailableError\(this\.status, this\.message\);\s*\}/,
+  );
   assert.match(api, /sendQuestion: \(threadId: string, content: string, requestKey: string\)/);
   assert.match(
     api,

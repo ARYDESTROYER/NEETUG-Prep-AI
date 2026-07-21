@@ -1,3 +1,7 @@
+# DEVELOPMENT-ONLY BASE COMPOSE STACK.
+# This file deliberately keeps local credentials, bind mounts, runserver, and debug defaults. It is
+# not a production recipe. Draft-preview content is default-off here and lives in compose.local.yaml;
+# production operators must not layer that local-only capability onto a public deployment.
 services:
   db:
     image: pgvector/pgvector:pg17
@@ -37,12 +41,12 @@ services:
       CELERY_RESULT_BACKEND: redis://valkey:6379/1
       CACHE_URL: redis://valkey:6379/2
       CELERY_TASK_ALWAYS_EAGER: "false"
+      NEETPG_LOCAL_DRAFT_PREVIEW_RELEASE: ""
+      NEETPG_LOCAL_PERSONAL_USE_ATTESTATION: ""
       # Closed loopback personal-study profile: high enough for a realistic
       # intensive study day, while still bounding frozen-form allocation.
       ASSESSMENT_DAILY_LIMIT: "40"
       ASSESSMENT_GUEST_DAILY_LIMIT: "40"
-      NEETPG_LOCAL_DRAFT_PREVIEW_RELEASE: 2026-V2+2026-S1+2026-C1+2026-I1
-      NEETPG_LOCAL_PERSONAL_USE_ATTESTATION: INDEPENDENT_CLINICIANS
     volumes:
       - .:/app
     depends_on:
@@ -67,10 +71,10 @@ services:
       CELERY_RESULT_BACKEND: redis://valkey:6379/1
       CACHE_URL: redis://valkey:6379/2
       CELERY_TASK_ALWAYS_EAGER: "false"
+      NEETPG_LOCAL_DRAFT_PREVIEW_RELEASE: ""
+      NEETPG_LOCAL_PERSONAL_USE_ATTESTATION: ""
       ASSESSMENT_DAILY_LIMIT: "40"
       ASSESSMENT_GUEST_DAILY_LIMIT: "40"
-      NEETPG_LOCAL_DRAFT_PREVIEW_RELEASE: 2026-V2+2026-S1+2026-C1+2026-I1
-      NEETPG_LOCAL_PERSONAL_USE_ATTESTATION: INDEPENDENT_CLINICIANS
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
@@ -139,10 +143,10 @@ services:
       CELERY_RESULT_BACKEND: redis://valkey:6379/1
       CACHE_URL: redis://valkey:6379/2
       CELERY_TASK_ALWAYS_EAGER: "false"
+      NEETPG_LOCAL_DRAFT_PREVIEW_RELEASE: ""
+      NEETPG_LOCAL_PERSONAL_USE_ATTESTATION: ""
       ASSESSMENT_DAILY_LIMIT: "40"
       ASSESSMENT_GUEST_DAILY_LIMIT: "40"
-      NEETPG_LOCAL_DRAFT_PREVIEW_RELEASE: 2026-V2+2026-S1+2026-C1+2026-I1
-      NEETPG_LOCAL_PERSONAL_USE_ATTESTATION: INDEPENDENT_CLINICIANS
     volumes:
       - .:/app
     depends_on:
@@ -172,10 +176,10 @@ services:
       CELERY_RESULT_BACKEND: redis://valkey:6379/1
       CACHE_URL: redis://valkey:6379/2
       CELERY_TASK_ALWAYS_EAGER: "false"
+      NEETPG_LOCAL_DRAFT_PREVIEW_RELEASE: ""
+      NEETPG_LOCAL_PERSONAL_USE_ATTESTATION: ""
       ASSESSMENT_DAILY_LIMIT: "40"
       ASSESSMENT_GUEST_DAILY_LIMIT: "40"
-      NEETPG_LOCAL_DRAFT_PREVIEW_RELEASE: 2026-V2+2026-S1+2026-C1+2026-I1
-      NEETPG_LOCAL_PERSONAL_USE_ATTESTATION: INDEPENDENT_CLINICIANS
     volumes:
       - .:/app
     depends_on:

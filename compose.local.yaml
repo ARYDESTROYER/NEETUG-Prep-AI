@@ -1,0 +1,23 @@
+# Explicit loopback-only personal-study overlay.
+# Never layer this file onto a public or non-debug deployment. Django independently rejects the
+# capability when debug, host, public-origin, exact-release, or attestation constraints are unsafe.
+services:
+  migrate:
+    environment:
+      NEETPG_LOCAL_DRAFT_PREVIEW_RELEASE: 2026-V2+2026-S1+2026-C1+2026-I1
+      NEETPG_LOCAL_PERSONAL_USE_ATTESTATION: INDEPENDENT_CLINICIANS
+
+  api:
+    environment:
+      NEETPG_LOCAL_DRAFT_PREVIEW_RELEASE: 2026-V2+2026-S1+2026-C1+2026-I1
+      NEETPG_LOCAL_PERSONAL_USE_ATTESTATION: INDEPENDENT_CLINICIANS
+
+  worker:
+    environment:
+      NEETPG_LOCAL_DRAFT_PREVIEW_RELEASE: 2026-V2+2026-S1+2026-C1+2026-I1
+      NEETPG_LOCAL_PERSONAL_USE_ATTESTATION: INDEPENDENT_CLINICIANS
+
+  beat:
+    environment:
+      NEETPG_LOCAL_DRAFT_PREVIEW_RELEASE: 2026-V2+2026-S1+2026-C1+2026-I1
+      NEETPG_LOCAL_PERSONAL_USE_ATTESTATION: INDEPENDENT_CLINICIANS

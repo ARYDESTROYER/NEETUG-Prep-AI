@@ -8,7 +8,10 @@ const ASSESSMENT_LIMIT_CODES = new Set([
   "assessment_daily_limit",
   "full_mock_daily_limit",
 ]);
+const API_ERROR_CODES = new Set<ApiErrorCode>(["exam_cycle_not_configured"]);
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export type ApiErrorCode = "exam_cycle_not_configured";
 
 export interface AssessmentLimitRecovery {
   code: "assessment_creation_cooldown" | "assessment_daily_limit" | "full_mock_daily_limit";
@@ -17,6 +20,32 @@ export interface AssessmentLimitRecovery {
   limit: number | null;
   attemptsUsed: number | null;
   latestCompletedAttemptId: string | null;
+}
+
+function apiErrorCodeCandidate(payload: unknown): unknown {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+  const root = payload as Record<string, unknown>;
+  if (typeof root.code === "string") return root.code;
+  if (!root.error || typeof root.error !== "object" || Array.isArray(root.error)) return null;
+  return (root.error as Record<string, unknown>).code;
+}
+
+export function safeApiErrorCode(payload: unknown): ApiErrorCode | null {
+  const candidate = apiErrorCodeCandidate(payload);
+  return typeof candidate === "string" && API_ERROR_CODES.has(candidate as ApiErrorCode)
+    ? candidate as ApiErrorCode
+    : null;
+}
+
+export function isContentUnavailableError(status: number, message: string): boolean {
+  const normalizedMessage = message.trim().toLowerCase();
+  return status === 400 && (
+    normalizedMessage.includes("fresh operational items")
+    || normalizedMessage === "no eligible operational item is available for this assessment."
+    || normalizedMessage === "the operational pool cannot satisfy the requested constraints."
+    || normalizedMessage.startsWith("no eligible reviewed item is available for this check:")
+    || normalizedMessage.startsWith("no eligible reviewed items are currently available for this check:")
+  );
 }
 
 function boundedInteger(value: unknown, maximum: number, minimum = 0): number | null {

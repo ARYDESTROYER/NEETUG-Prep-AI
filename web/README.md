@@ -42,6 +42,27 @@ The root Docker Compose web profile loads non-secret Docker-network values from 
 
 The OpenAI API key belongs only in the backend environment. It must never be configured in this web package or shipped to the browser.
 
+## Reverse-proxy deployment
+
+When TLS terminates at nginx, Caddy, Traefik, an ALB, or another trusted edge, the edge must
+**overwrite** client-supplied forwarding headers before proxying to the learner web process. Keep
+that process on a loopback or private-network listener; do not expose it as a second public ingress.
+For nginx, the relevant location should include:
+
+```nginx
+proxy_set_header Host $host;
+proxy_set_header X-Forwarded-Host $host;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_pass http://127.0.0.1:3000;
+```
+
+The gateway trusts `X-Forwarded-Host` and `X-Forwarded-Proto` only as a complete, strictly valid
+pair. It uses their canonical origin for same-origin write checks and secure-cookie decisions, then
+re-synthesizes only `X-Forwarded-Proto` for Django. It does not forward the browser's `Host`,
+`X-Forwarded-Host`, `X-Forwarded-For`, cookies, or arbitrary proxy metadata to the API. Django's
+production `SECURE_SSL_REDIRECT` should remain enabled; the synthesized protocol tells Django that
+the public request was already HTTPS even when `BACKEND_API_BASE_URL` uses private HTTP.
+
 ## Verification
 
 ```bash

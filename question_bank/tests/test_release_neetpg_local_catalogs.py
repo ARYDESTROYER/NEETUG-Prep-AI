@@ -4,7 +4,7 @@ import json
 from io import StringIO
 
 import pytest
-from django.core.management import call_command
+from django.core.management import call_command, get_commands
 from django.core.management.base import CommandError
 
 from question_bank.data.neetpg_mock_v1.catalog import (
@@ -30,15 +30,32 @@ REVIEWERS = {
 }
 
 
+def test_governed_pilot_release_has_a_clear_public_command_alias():
+    assert get_commands()["release_neetpg_pilot_catalogs"] == "question_bank"
+
+    from question_bank.management.commands.release_neetpg_local_catalogs import (
+        Command as LegacyCommand,
+    )
+    from question_bank.management.commands.release_neetpg_pilot_catalogs import (
+        Command as PilotCommand,
+    )
+
+    assert issubclass(PilotCommand, LegacyCommand)
+    assert "governed pilot" in PilotCommand.help
+
+
 def _seed_exact_catalogs() -> None:
     call_command("seed_neetpg_mock_v1", verbosity=0)
     call_command("seed_neetpg_requested_concepts_v1", verbosity=0)
 
 
-def _release(**options: object) -> dict[str, object]:
+def _release(
+    command_name: str = "release_neetpg_local_catalogs",
+    **options: object,
+) -> dict[str, object]:
     output = StringIO()
     call_command(
-        "release_neetpg_local_catalogs",
+        command_name,
         stdout=output,
         verbosity=0,
         **REVIEWERS,
@@ -85,7 +102,7 @@ def test_release_fails_closed_when_both_exact_catalogs_are_not_seeded(seeded_cur
 def test_release_dry_run_validates_full_workflow_and_rolls_back(seeded_curriculum):
     _seed_exact_catalogs()
 
-    payload = _release(dry_run=True)
+    payload = _release("release_neetpg_pilot_catalogs", dry_run=True)
 
     assert payload["release"] == "2026-V2+2026-S1"
     assert payload["dry_run"] is True

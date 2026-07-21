@@ -22,8 +22,11 @@ import type {
   StudyPlan,
 } from "./contracts";
 import {
+  isContentUnavailableError,
+  safeApiErrorCode,
   safeApiErrorMessage,
   safeAssessmentLimitRecovery,
+  type ApiErrorCode,
   type AssessmentLimitRecovery,
 } from "./error-safety";
 
@@ -32,6 +35,7 @@ export class ApiError extends Error {
   public readonly payload: unknown;
   public readonly retryAfterSeconds: number | null;
   public readonly assessmentLimit: AssessmentLimitRecovery | null;
+  public readonly code: ApiErrorCode | null;
 
   constructor(
     message: string,
@@ -46,6 +50,7 @@ export class ApiError extends Error {
     this.payload = payload;
     this.retryAfterSeconds = retryAfterSeconds;
     this.assessmentLimit = assessmentLimit;
+    this.code = safeApiErrorCode(payload);
   }
 
   get isOffline() {
@@ -53,7 +58,7 @@ export class ApiError extends Error {
   }
 
   get isContentUnavailable() {
-    return this.status === 400 && this.message.toLowerCase().includes("fresh operational items");
+    return isContentUnavailableError(this.status, this.message);
   }
 
   get isDailyAssessmentLimit() {
@@ -62,6 +67,10 @@ export class ApiError extends Error {
 
   get isDailyFullMockLimit() {
     return this.assessmentLimit?.code === "full_mock_daily_limit";
+  }
+
+  get isExamCycleNotConfigured() {
+    return this.code === "exam_cycle_not_configured";
   }
 }
 
